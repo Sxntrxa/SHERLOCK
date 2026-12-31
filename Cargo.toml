@@ -5,12 +5,16 @@ edition = "2021"
 description = "SHERLOCK pure native Linux 3D hologram and WATSON core desktop application"
 
 [dependencies]
+base64 = "0.23"
 bevy = { version = "0.20", default-features = false, features = ["3d", "ui"] }
 bevy_egui = { version = "0.43", default-features = false, features = ["default_fonts", "render", "bevy_ui", "picking", "manage_clipboard"] }
+cpal = "0.17"
 linux-video = "0.1"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+zune-jpeg = "0.5"
 
 # Compile dependencies with optimizations in dev mode for smooth 60fps 3D rendering.
 [profile.dev.package."*"]

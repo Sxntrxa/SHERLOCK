@@ -1,6 +1,19 @@
+use crate::audio::AudioState;
+use crate::memory::MemoryState;
 use crate::optics::{HoloState, OpticsMode};
+use crate::vision::VisionState;
+use base64::Engine;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +40,11 @@ pub enum WatsonToolCall {
     Collapse,
     Reset,
     SetOpticsMode { mode: OpticsMode },
+    SetMotionPause { paused: bool },
+    TogglePreview { visible: bool },
+    RecenterHead,
+    RememberFact { fact: String },
+    ForgetFact { keyword: String },
     SetState { state: WatsonStatus },
     Help,
     Unknown { raw: String },
@@ -35,6 +53,14 @@ pub enum WatsonToolCall {
 #[derive(Message, Debug, Clone)]
 pub struct WatsonPromptMessage {
     pub text: String,
+}
+
+#[derive(Message, Debug, Clone)]
+pub struct WatsonAudioMessage {
+    pub wav_bytes: Vec<u8>,
+    pub duration_secs: f32,
+    pub device_name: String,
+    pub sample_rate: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,12 +78,51 @@ pub struct LogEntry {
     pub tone: LogTone,
 }
 
-#[derive(Resource, Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeminiConfig {
+    pub api_key: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeminiParsedReply {
+    pub text: Option<String>,
+    pub tool_calls: Vec<WatsonToolCall>,
+}
+
+enum GeminiInput {
+    Text(String),
+    Audio {
+        wav_bytes: Vec<u8>,
+        duration_secs: f32,
+    },
+}
+
+struct GeminiWorkerRequest {
+    input: GeminiInput,
+    history: Vec<(String, String)>,
+    system_instruction: String,
+}
+
+struct GeminiWorkerResponse {
+    original_prompt: String,
+    allow_local_fallback: bool,
+    result: Result<GeminiParsedReply, String>,
+}
+
+pub const MAX_CONVERSATION_TURNS: usize = 10;
+
+#[derive(Resource)]
 pub struct WatsonState {
     pub status: WatsonStatus,
     pub last_tool: Option<String>,
     pub log: Vec<LogEntry>,
+    pub gemini_model: Option<String>,
     idle_countdown: Option<Timer>,
+    history: Vec<(String, String)>,
+    pending_requests: usize,
+    worker_tx: Option<Mutex<Sender<GeminiWorkerRequest>>>,
+    worker_rx: Option<Mutex<Receiver<GeminiWorkerResponse>>>,
 }
 
 impl Default for WatsonState {
@@ -66,12 +131,43 @@ impl Default for WatsonState {
             status: WatsonStatus::Idle,
             last_tool: None,
             log: Vec::new(),
+            gemini_model: None,
             idle_countdown: None,
+            history: Vec::new(),
+            pending_requests: 0,
+            worker_tx: None,
+            worker_rx: None,
         }
     }
 }
 
 impl WatsonState {
+    pub fn is_gemini_enabled(&self) -> bool {
+        self.worker_tx.is_some()
+    }
+
+    pub fn is_awaiting_gemini(&self) -> bool {
+        self.pending_requests > 0
+    }
+
+    pub fn history_turns(&self) -> usize {
+        self.history.len()
+    }
+
+    pub fn clear_chat(&mut self) {
+        self.history.clear();
+        self.log.clear();
+        self.last_tool = None;
+    }
+
+    pub fn backend_mode_label(&self) -> &'static str {
+        if self.is_gemini_enabled() {
+            "WATSON: GEMINI"
+        } else {
+            "WATSON: LOCAL"
+        }
+    }
+
     pub fn push_log(&mut self, tag: impl Into<String>, text: impl Into<String>, tone: LogTone) {
         self.log.push(LogEntry {
             tag: tag.into(),
@@ -83,6 +179,66 @@ impl WatsonState {
             self.log.drain(0..drain_count);
         }
     }
+
+    pub fn record_turn(&mut self, user: String, model: String) {
+        self.history.push((user, model));
+        if self.history.len() > MAX_CONVERSATION_TURNS {
+            let drop_n = self.history.len() - MAX_CONVERSATION_TURNS;
+            self.history.drain(0..drop_n);
+        }
+    }
+}
+
+fn parse_dotenv_content(content: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((k, v)) = body.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim();
+        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            val = &val[1..val.len() - 1];
+        }
+        pairs.push((key.to_string(), val.to_string()));
+    }
+    pairs
+}
+
+fn read_dotenv_var(path: &Path, target_key: &str) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    parse_dotenv_content(&content)
+        .into_iter()
+        .rev()
+        .find(|(k, v)| k == target_key && !v.trim().is_empty())
+        .map(|(_, v)| v)
+}
+
+pub fn load_gemini_config() -> Option<GeminiConfig> {
+    let env_path = Path::new(".env");
+
+    let api_key = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| read_dotenv_var(env_path, "GEMINI_API_KEY"))?;
+
+    let model = std::env::var("GEMINI_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| read_dotenv_var(env_path, "GEMINI_MODEL"))
+        .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
+
+    Some(GeminiConfig { api_key, model })
 }
 
 pub fn parse_command(input: &str) -> WatsonToolCall {
@@ -103,6 +259,28 @@ pub fn parse_command(input: &str) -> WatsonToolCall {
         return WatsonToolCall::Explode { factor };
     }
 
+    if lower.starts_with("remember ") || lower.starts_with("remember:") {
+        let fact = trimmed["remember".len()..]
+            .trim_start_matches([':', ' '])
+            .trim();
+        if !fact.is_empty() {
+            return WatsonToolCall::RememberFact {
+                fact: fact.to_string(),
+            };
+        }
+    }
+
+    if lower.starts_with("forget ") || lower.starts_with("forget:") {
+        let kw = trimmed["forget".len()..]
+            .trim_start_matches([':', ' '])
+            .trim();
+        if !kw.is_empty() {
+            return WatsonToolCall::ForgetFact {
+                keyword: kw.to_string(),
+            };
+        }
+    }
+
     match lower.as_str() {
         "collapse" | "assemble" | "close" => WatsonToolCall::Collapse,
         "reset" | "center" | "home" => WatsonToolCall::Reset,
@@ -114,6 +292,11 @@ pub fn parse_command(input: &str) -> WatsonToolCall {
         "mode:monitor" | "monitor" => WatsonToolCall::SetOpticsMode {
             mode: OpticsMode::Monitor,
         },
+        "pause" | "motion:pause" | "pause_motion" => WatsonToolCall::SetMotionPause { paused: true },
+        "resume" | "motion:resume" => WatsonToolCall::SetMotionPause { paused: false },
+        "preview:on" => WatsonToolCall::TogglePreview { visible: true },
+        "preview:off" => WatsonToolCall::TogglePreview { visible: false },
+        "recenter" | "recenter_head" => WatsonToolCall::RecenterHead,
         "state:idle" | "idle" => WatsonToolCall::SetState {
             state: WatsonStatus::Idle,
         },
@@ -130,13 +313,653 @@ pub fn parse_command(input: &str) -> WatsonToolCall {
     }
 }
 
+fn gemini_tools_declaration() -> Value {
+    json!([{
+        "functionDeclarations": [
+            {
+                "name": "set_explode",
+                "description": "Expand or collapse the 3D SHERLOCK Astrolabe shells. Use 0.0 for assembled, 1.0 for fully exploded.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "factor": {
+                            "type": "NUMBER",
+                            "description": "Explode amount from 0.0 (collapsed) to 1.0 (fully exploded)."
+                        }
+                    },
+                    "required": ["factor"]
+                }
+            },
+            {
+                "name": "reset_view",
+                "description": "Reset the 3D Astrolabe rotation, explode factor, scale, and projection origin to default.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "set_optics_mode",
+                "description": "Switch SHERLOCK display optics between normal monitor view and Pepper's Ghost beamsplitter reflection mode.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "mode": {
+                            "type": "STRING",
+                            "enum": ["monitor", "peppers_ghost"],
+                            "description": "Target optics mode."
+                        }
+                    },
+                    "required": ["mode"]
+                }
+            },
+            {
+                "name": "set_motion_pause",
+                "description": "Pause or resume continuous ambient Astrolabe rotation and WATSON Core pulse animation.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "paused": {
+                            "type": "BOOLEAN",
+                            "description": "True to pause motion, false to resume."
+                        }
+                    },
+                    "required": ["paused"]
+                }
+            },
+            {
+                "name": "toggle_preview",
+                "description": "Show or hide the V4L2 camera Vision Preview panel in the HUD.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "visible": {
+                            "type": "BOOLEAN",
+                            "description": "True to show camera preview, false to hide it."
+                        }
+                    },
+                    "required": ["visible"]
+                }
+            },
+            {
+                "name": "recenter_head",
+                "description": "Recenter the Off-Axis head parallax origin to the operator's current seated position.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "remember_fact",
+                "description": "Save a persistent fact, preference, or operator instruction into WATSON long-term local memory.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "fact": {
+                            "type": "STRING",
+                            "description": "Concise fact or preference to remember."
+                        }
+                    },
+                    "required": ["fact"]
+                }
+            },
+            {
+                "name": "forget_fact",
+                "description": "Delete matching saved memories from WATSON long-term local memory using a keyword.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "keyword": {
+                            "type": "STRING",
+                            "description": "Keyword or phrase to match memories to remove."
+                        }
+                    },
+                    "required": ["keyword"]
+                }
+            }
+        ]
+    }])
+}
+
+fn history_to_contents(history: &[(String, String)]) -> Vec<Value> {
+    let mut contents = Vec::with_capacity(history.len() * 2 + 1);
+    for (u, m) in history {
+        contents.push(json!({
+            "role": "user",
+            "parts": [{ "text": u }]
+        }));
+        contents.push(json!({
+            "role": "model",
+            "parts": [{ "text": m }]
+        }));
+    }
+    contents
+}
+
+fn wrap_gemini_request(contents: Vec<Value>, system_instruction: &str) -> Value {
+    json!({
+        "systemInstruction": {
+            "parts": [{
+                "text": system_instruction
+            }]
+        },
+        "contents": contents,
+        "tools": gemini_tools_declaration(),
+        "generationConfig": {
+            "temperature": 0.35,
+            "maxOutputTokens": 360
+        }
+    })
+}
+
+pub fn build_gemini_payload(
+    prompt: &str,
+    history: &[(String, String)],
+    system_instruction: &str,
+) -> Value {
+    let mut contents = history_to_contents(history);
+    contents.push(json!({
+        "role": "user",
+        "parts": [{ "text": prompt }]
+    }));
+    wrap_gemini_request(contents, system_instruction)
+}
+
+pub fn build_gemini_audio_payload(
+    wav_bytes: &[u8],
+    history: &[(String, String)],
+    system_instruction: &str,
+) -> Value {
+    let mut contents = history_to_contents(history);
+    let encoded_wav = base64::engine::general_purpose::STANDARD.encode(wav_bytes);
+    contents.push(json!({
+        "role": "user",
+        "parts": [
+            {
+                "inlineData": {
+                    "mimeType": "audio/wav",
+                    "data": encoded_wav
+                }
+            },
+            {
+                "text": "Listen to the user's speech. Call tool function(s) only if they ask to control SHERLOCK or manage memory. Answer directly with zero chatbot filler or trailing questions, following the persona rules."
+            }
+        ]
+    }));
+    wrap_gemini_request(contents, system_instruction)
+}
+
+const TRAILING_THAI_FLUFF: &[&str] = &[
+    "มีเรื่องอะไรให้ผมช่วยดูแลเพิ่มเติมไหมครับ",
+    "มีเรื่องอะไรให้ผมช่วยดูแลเพิ่มเติมไหม",
+    "มีเรื่องอะไรให้ช่วยดูแลเพิ่มเติมไหมครับ",
+    "มีเรื่องอะไรให้ช่วยเพิ่มเติมไหมครับ",
+    "มีอะไรให้ผมช่วยดูแลเพิ่มเติมไหมครับ",
+    "มีอะไรให้ผมช่วยเพิ่มเติมไหมครับ",
+    "มีอะไรให้ผมช่วยเพิ่มเติมไหม",
+    "มีอะไรให้ช่วยเพิ่มเติมไหมครับ",
+    "มีอะไรให้ช่วยเพิ่มเติมไหม",
+    "มีอะไรให้ผมช่วยอีกไหมครับ",
+    "มีอะไรให้ช่วยอีกไหมครับ",
+    "มีคำถามหรือเรื่องอะไรให้ช่วยเพิ่มเติมไหมครับ",
+    "มีคำถามอะไรเพิ่มเติมไหมครับ",
+    "หากมีคำถามหรือสงสัยอะไรถามได้เลยครับ",
+    "หากมีคำถามเพิ่มเติมถามได้เลยครับ",
+    "หากมีอะไรให้ผมช่วยบอกได้เลยครับ",
+    "หากมีอะไรให้ช่วยบอกได้เลยครับ",
+    "หากสงสัยถามได้เลยครับ",
+    "ถ้ามีอะไรให้ผมช่วยบอกได้เลยครับ",
+    "ถ้ามีอะไรให้ช่วยบอกได้เลยครับ",
+    "ถ้าสงสัยถามได้เลยครับ",
+    "ถามผมได้เลยนะครับ",
+    "ถามได้เลยนะครับ",
+    "ถามได้เลยครับ",
+    "ยินดีให้บริการครับ",
+    "ยินดีมากครับ",
+    "ยินดีครับ",
+];
+
+const TRAILING_EN_FLUFF: &[&str] = &[
+    "is there anything else i can help you with",
+    "is there anything else i can assist you with",
+    "let me know if you need anything else",
+    "let me know if you have any other questions",
+    "feel free to ask if you have any questions",
+    "how else can i help you",
+    "anything else i can help with",
+];
+
+pub fn trim_chatbot_fluff(text: &str) -> String {
+    let original = text.trim();
+    if original.is_empty() {
+        return String::new();
+    }
+
+    let mut current = original;
+    loop {
+        let stripped_tail = current.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '.' | '?' | '!' | '？' | '！' | '"' | '\'' | '”' | '’')
+        });
+        let mut next: Option<&str> = None;
+
+        for phrase in TRAILING_THAI_FLUFF {
+            if let Some(prefix) = stripped_tail.strip_suffix(phrase) {
+                next = Some(prefix);
+                break;
+            }
+        }
+
+        if next.is_none() {
+            for phrase in TRAILING_EN_FLUFF {
+                let len = phrase.len();
+                if stripped_tail.len() >= len {
+                    let split_at = stripped_tail.len() - len;
+                    if stripped_tail.is_char_boundary(split_at)
+                        && stripped_tail[split_at..].eq_ignore_ascii_case(phrase)
+                    {
+                        next = Some(&stripped_tail[..split_at]);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some(candidate_raw) = next else {
+            break;
+        };
+        let candidate = candidate_raw.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-')
+        });
+        if candidate.is_empty() {
+            break;
+        }
+        current = candidate;
+    }
+
+    current.trim().to_string()
+}
+
+pub fn parse_gemini_response(body: &Value) -> Result<GeminiParsedReply, String> {
+    if let Some(err_obj) = body.get("error") {
+        let msg = err_obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Gemini API returned an error.");
+        return Err(msg.to_string());
+    }
+
+    let parts = body
+        .get("candidates")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+        .ok_or_else(|| "Gemini response contained no candidate parts.".to_string())?;
+
+    let mut texts = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    for part in parts {
+        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                texts.push(trimmed.to_string());
+            }
+        }
+        if let Some(fc) = part.get("functionCall") {
+            if let Some(call) = parse_function_call(fc) {
+                tool_calls.push(call);
+            }
+        }
+    }
+
+    let text = if texts.is_empty() {
+        None
+    } else {
+        Some(texts.join(" "))
+    };
+
+    Ok(GeminiParsedReply { text, tool_calls })
+}
+
+fn parse_function_call(fc: &Value) -> Option<WatsonToolCall> {
+    let name = fc.get("name")?.as_str()?;
+    let args = fc.get("args");
+
+    match name {
+        "set_explode" => {
+            let factor = args
+                .and_then(|a| a.get("factor"))
+                .and_then(|v| v.as_f64())
+                .map(|v| (v as f32).clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+            Some(WatsonToolCall::Explode { factor })
+        }
+        "reset_view" => Some(WatsonToolCall::Reset),
+        "set_optics_mode" => {
+            let mode_str = args
+                .and_then(|a| a.get("mode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("monitor");
+            let mode = match mode_str {
+                "peppers_ghost" => OpticsMode::PeppersGhost,
+                _ => OpticsMode::Monitor,
+            };
+            Some(WatsonToolCall::SetOpticsMode { mode })
+        }
+        "set_motion_pause" => {
+            let paused = args
+                .and_then(|a| a.get("paused"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            Some(WatsonToolCall::SetMotionPause { paused })
+        }
+        "toggle_preview" => {
+            let visible = args
+                .and_then(|a| a.get("visible"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            Some(WatsonToolCall::TogglePreview { visible })
+        }
+        "recenter_head" => Some(WatsonToolCall::RecenterHead),
+        "remember_fact" => {
+            let fact = args
+                .and_then(|a| a.get("fact"))
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
+            if fact.is_empty() {
+                None
+            } else {
+                Some(WatsonToolCall::RememberFact { fact })
+            }
+        }
+        "forget_fact" => {
+            let keyword = args
+                .and_then(|a| a.get("keyword"))
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
+            if keyword.is_empty() {
+                None
+            } else {
+                Some(WatsonToolCall::ForgetFact { keyword })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn describe_worker_input(input: &GeminiInput) -> (String, bool) {
+    match input {
+        GeminiInput::Text(text) => (text.clone(), true),
+        GeminiInput::Audio { duration_secs, .. } => (format!("[Voice {duration_secs:.1}s]"), false),
+    }
+}
+
+fn gemini_worker_loop(
+    config: GeminiConfig,
+    req_rx: Receiver<GeminiWorkerRequest>,
+    res_tx: Sender<GeminiWorkerResponse>,
+) {
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            while let Ok(req) = req_rx.recv() {
+                let (original_prompt, allow_local_fallback) = describe_worker_input(&req.input);
+                let _ = res_tx.send(GeminiWorkerResponse {
+                    original_prompt,
+                    allow_local_fallback,
+                    result: Err(format!("HTTPS client initialization failed: {err}")),
+                });
+            }
+            return;
+        }
+    };
+
+    let endpoint = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        config.model
+    );
+
+    while let Ok(req) = req_rx.recv() {
+        let (original_prompt, allow_local_fallback) = describe_worker_input(&req.input);
+        let payload = match &req.input {
+            GeminiInput::Text(prompt) => {
+                build_gemini_payload(prompt, &req.history, &req.system_instruction)
+            }
+            GeminiInput::Audio { wav_bytes, .. } => {
+                build_gemini_audio_payload(wav_bytes, &req.history, &req.system_instruction)
+            }
+        };
+        // Pass API key in x-goog-api-key header so URL error logs never expose secrets.
+        let outcome = client
+            .post(&endpoint)
+            .header("x-goog-api-key", &config.api_key)
+            .json(&payload)
+            .send()
+            .map_err(|e| format!("Network request failed: {e}"))
+            .and_then(|resp| {
+                let status = resp.status();
+                let json: Value = resp
+                    .json()
+                    .map_err(|e| format!("Invalid JSON response (HTTP {status}): {e}"))?;
+                if !status.is_success() {
+                    let msg = json
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("Gemini HTTP request rejected.");
+                    return Err(format!("HTTP {}: {msg}", status.as_u16()));
+                }
+                parse_gemini_response(&json)
+            });
+
+        if res_tx
+            .send(GeminiWorkerResponse {
+                original_prompt,
+                allow_local_fallback,
+                result: outcome,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+fn execute_tool_call(
+    call: WatsonToolCall,
+    holo: &mut HoloState,
+    vision: &mut VisionState,
+    watson: &mut WatsonState,
+    memory: &mut MemoryState,
+) -> (String, String, LogTone, bool) {
+    match call {
+        WatsonToolCall::Explode { factor } => {
+            holo.set_explode(factor);
+            let pct = (factor * 100.0).round() as u32;
+            let reply = if pct == 0 {
+                "ประกอบชิ้นส่วนกลับแล้วครับ".to_string()
+            } else {
+                format!("แยกชิ้นส่วน {pct} เปอร์เซ็นต์ครับ")
+            };
+            ("holo.explode".to_string(), reply, LogTone::Tool, false)
+        }
+        WatsonToolCall::Collapse => {
+            holo.set_explode(0.0);
+            (
+                "holo.collapse".to_string(),
+                "ประกอบชิ้นส่วนกลับแล้วครับ".to_string(),
+                LogTone::Tool,
+                false,
+            )
+        }
+        WatsonToolCall::Reset => {
+            holo.reset_pose();
+            (
+                "holo.reset".to_string(),
+                "รีเซ็ตมุมมองกลับค่าเริ่มต้นแล้วครับ".to_string(),
+                LogTone::Tool,
+                false,
+            )
+        }
+        WatsonToolCall::SetOpticsMode { mode } => {
+            holo.optics_mode = mode;
+            let (tool, reply) = match mode {
+                OpticsMode::Monitor => ("optics.monitor", "สลับเป็นโหมดจอมอนิเตอร์แล้วครับ"),
+                OpticsMode::PeppersGhost => {
+                    ("optics.peppers_ghost", "สลับเป็นโหมดเพปเปอร์โกสต์แล้วครับ")
+                }
+            };
+            (tool.to_string(), reply.to_string(), LogTone::Tool, false)
+        }
+        WatsonToolCall::SetMotionPause { paused } => {
+            holo.motion_paused = paused;
+            if paused {
+                holo.angular_velocity = Vec2::ZERO;
+            }
+            let reply = if paused {
+                "หยุดการหมุนโฮโลแกรมชั่วคราวแล้วครับ"
+            } else {
+                "เปิดการหมุนโฮโลแกรมต่อแล้วครับ"
+            };
+            (
+                "holo.motion".to_string(),
+                reply.to_string(),
+                LogTone::Tool,
+                false,
+            )
+        }
+        WatsonToolCall::TogglePreview { visible } => {
+            vision.preview_visible = visible;
+            let reply = if visible {
+                "เปิดหน้าต่างภาพกล้องแล้วครับ"
+            } else {
+                "ปิดหน้าต่างภาพกล้องแล้วครับ"
+            };
+            (
+                "vision.preview".to_string(),
+                reply.to_string(),
+                LogTone::Tool,
+                false,
+            )
+        }
+        WatsonToolCall::RecenterHead => {
+            vision.recenter_head();
+            holo.set_head_offset(Vec3::ZERO);
+            (
+                "vision.recenter".to_string(),
+                "ตั้งศูนย์ตำแหน่งศีรษะใหม่แล้วครับ".to_string(),
+                LogTone::Tool,
+                false,
+            )
+        }
+        WatsonToolCall::RememberFact { fact } => match memory.remember(&fact) {
+            Ok(Some(_)) => (
+                "memory.remember".to_string(),
+                format!("บันทึกความจำไว้แล้วครับ: {fact}"),
+                LogTone::Tool,
+                false,
+            ),
+            Ok(None) => (
+                "memory.remember".to_string(),
+                "ความจำนี้ถูกบันทึกไว้อยู่แล้วครับ".to_string(),
+                LogTone::Info,
+                false,
+            ),
+            Err(err) => (
+                "memory.error".to_string(),
+                format!("บันทึกความจำไม่สำเร็จ: {err}"),
+                LogTone::Error,
+                false,
+            ),
+        },
+        WatsonToolCall::ForgetFact { keyword } => match memory.forget_by_keyword(&keyword) {
+            Ok(0) => (
+                "memory.forget".to_string(),
+                format!("ไม่พบความจำที่เกี่ยวกับ {keyword} ครับ"),
+                LogTone::Info,
+                false,
+            ),
+            Ok(n) => (
+                "memory.forget".to_string(),
+                format!("ลบความจำที่เกี่ยวกับ {keyword} ออก {n} รายการครับ"),
+                LogTone::Tool,
+                false,
+            ),
+            Err(err) => (
+                "memory.error".to_string(),
+                format!("ลบความจำไม่สำเร็จ: {err}"),
+                LogTone::Error,
+                false,
+            ),
+        },
+        WatsonToolCall::SetState { state } => {
+            watson.status = state;
+            (
+                "watson.state".to_string(),
+                format!("ตั้งสถานะ WATSON เป็น {} แล้วครับ", state.label()),
+                LogTone::Tool,
+                true,
+            )
+        }
+        WatsonToolCall::Help => (
+            "watson.help".to_string(),
+            "Local commands: explode [0..1], collapse, reset, mode:peppers_ghost, mode:monitor, pause, resume, preview:on|off, recenter, remember <fact>, forget <keyword>.".to_string(),
+            LogTone::Info,
+            false,
+        ),
+        WatsonToolCall::Unknown { raw } => (
+            "watson.unrecognized".to_string(),
+            format!(
+                "ไม่รู้จักคำสั่ง '{}' ลองใช้ explode, collapse, reset, mode:peppers_ghost หรือตั้ง GEMINI_API_KEY",
+                raw
+            ),
+            LogTone::Error,
+            false,
+        ),
+    }
+}
+
 pub struct WatsonPlugin;
 
 impl Plugin for WatsonPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<WatsonState>()
+        let mut state = WatsonState::default();
+
+        if let Some(config) = load_gemini_config() {
+            let model_name = config.model.clone();
+            let (req_tx, req_rx) = mpsc::channel::<GeminiWorkerRequest>();
+            let (res_tx, res_rx) = mpsc::channel::<GeminiWorkerResponse>();
+
+            if thread::Builder::new()
+                .name("sherlock-watson-gemini".to_string())
+                .spawn(move || gemini_worker_loop(config, req_rx, res_tx))
+                .is_ok()
+            {
+                state.gemini_model = Some(model_name);
+                state.worker_tx = Some(Mutex::new(req_tx));
+                state.worker_rx = Some(Mutex::new(res_rx));
+            }
+        }
+
+        app.insert_resource(state)
             .add_message::<WatsonPromptMessage>()
-            .add_systems(Update, (process_watson_prompts, tick_watson_idle_timer).chain());
+            .add_message::<WatsonAudioMessage>()
+            .add_systems(
+                Update,
+                (
+                    process_watson_prompts,
+                    process_watson_audio,
+                    poll_gemini_responses,
+                    tick_watson_idle_timer,
+                )
+                    .chain(),
+            );
     }
 }
 
@@ -144,6 +967,9 @@ fn process_watson_prompts(
     mut prompts: MessageReader<WatsonPromptMessage>,
     mut watson: ResMut<WatsonState>,
     mut holo: ResMut<HoloState>,
+    mut vision: ResMut<VisionState>,
+    mut memory: ResMut<MemoryState>,
+    audio: Res<AudioState>,
 ) {
     for prompt in prompts.read() {
         let raw = prompt.text.trim();
@@ -152,91 +978,193 @@ fn process_watson_prompts(
         }
 
         watson.push_log("YOU", raw.to_string(), LogTone::User);
-        let call = parse_command(raw);
 
-        match call {
-            WatsonToolCall::Explode { factor } => {
-                holo.set_explode(factor);
-                watson.last_tool = Some("holo.explode".to_string());
-                watson.status = WatsonStatus::Speaking;
-                watson.idle_countdown = Some(Timer::from_seconds(1.8, TimerMode::Once));
-                watson.push_log(
-                    "WATSON:holo.explode",
-                    format!(
-                        "Expanding astrolabe assembly to {}%.",
-                        (factor * 100.0).round() as u32
-                    ),
-                    LogTone::Tool,
-                );
+        let sent_to_gemini = if let Some(tx_lock) = &watson.worker_tx {
+            let req = GeminiWorkerRequest {
+                input: GeminiInput::Text(raw.to_string()),
+                history: watson.history.clone(),
+                system_instruction: memory.build_system_instruction(),
+            };
+            tx_lock
+                .lock()
+                .ok()
+                .map(|tx| tx.send(req).is_ok())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        if sent_to_gemini {
+            watson.pending_requests += 1;
+            watson.status = WatsonStatus::Listening;
+            watson.idle_countdown = None;
+            continue;
+        }
+
+        dispatch_local_command(
+            raw,
+            &mut watson,
+            &mut holo,
+            &mut vision,
+            &mut memory,
+            &audio,
+        );
+    }
+}
+
+fn process_watson_audio(
+    mut audio_msgs: MessageReader<WatsonAudioMessage>,
+    mut watson: ResMut<WatsonState>,
+    memory: Res<MemoryState>,
+    audio: Res<AudioState>,
+) {
+    for msg in audio_msgs.read() {
+        if msg.wav_bytes.is_empty() {
+            continue;
+        }
+
+        watson.push_log(
+            "YOU",
+            format!(
+                "[Voice {:.1}s | {} @ {} Hz]",
+                msg.duration_secs, msg.device_name, msg.sample_rate
+            ),
+            LogTone::User,
+        );
+
+        let sent_to_gemini = if let Some(tx_lock) = &watson.worker_tx {
+            let req = GeminiWorkerRequest {
+                input: GeminiInput::Audio {
+                    wav_bytes: msg.wav_bytes.clone(),
+                    duration_secs: msg.duration_secs,
+                },
+                history: watson.history.clone(),
+                system_instruction: memory.build_system_instruction(),
+            };
+            tx_lock
+                .lock()
+                .ok()
+                .map(|tx| tx.send(req).is_ok())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        if sent_to_gemini {
+            watson.pending_requests += 1;
+            watson.status = WatsonStatus::Listening;
+            watson.idle_countdown = None;
+            audio.play_instant_ack();
+        } else {
+            watson.status = WatsonStatus::Idle;
+            watson.idle_countdown = None;
+            watson.push_log(
+                "VOICE",
+                "Voice input requires GEMINI_API_KEY in .env (currently WATSON: LOCAL).",
+                LogTone::Error,
+            );
+        }
+    }
+}
+
+fn dispatch_local_command(
+    raw: &str,
+    watson: &mut WatsonState,
+    holo: &mut HoloState,
+    vision: &mut VisionState,
+    memory: &mut MemoryState,
+    audio: &AudioState,
+) {
+    let call = parse_command(raw);
+    let is_unknown = matches!(call, WatsonToolCall::Unknown { .. });
+    let (tool, reply, tone, hold_state) = execute_tool_call(call, holo, vision, watson, memory);
+
+    watson.last_tool = Some(tool.clone());
+    if hold_state {
+        watson.idle_countdown = None;
+    } else {
+        watson.status = if is_unknown {
+            WatsonStatus::Listening
+        } else {
+            WatsonStatus::Speaking
+        };
+        watson.idle_countdown = Some(Timer::from_seconds(1.8, TimerMode::Once));
+    }
+    if tone != LogTone::Error {
+        audio.speak(&reply);
+    }
+    watson.push_log(format!("WATSON:{tool}"), reply, tone);
+}
+
+fn poll_gemini_responses(
+    mut watson: ResMut<WatsonState>,
+    mut holo: ResMut<HoloState>,
+    mut vision: ResMut<VisionState>,
+    mut memory: ResMut<MemoryState>,
+    audio: Res<AudioState>,
+) {
+    let mut responses = Vec::new();
+    if let Some(rx_lock) = &watson.worker_rx {
+        if let Ok(rx) = rx_lock.lock() {
+            while let Ok(resp) = rx.try_recv() {
+                responses.push(resp);
             }
-            WatsonToolCall::Collapse => {
-                holo.set_explode(0.0);
-                watson.last_tool = Some("holo.collapse".to_string());
+        }
+    }
+
+    for resp in responses {
+        watson.pending_requests = watson.pending_requests.saturating_sub(1);
+        match resp.result {
+            Ok(parsed) => {
+                let mut tool_summaries = Vec::new();
+                for call in parsed.tool_calls {
+                    let (tool, summary, tone, _) =
+                        execute_tool_call(call, &mut holo, &mut vision, &mut watson, &mut memory);
+                    watson.last_tool = Some(tool.clone());
+                    watson.push_log(format!("TOOL:{tool}"), summary.clone(), tone);
+                    tool_summaries.push(summary);
+                }
+
+                let cleaned_model_text = parsed
+                    .text
+                    .map(|t| trim_chatbot_fluff(&t))
+                    .filter(|t| !t.is_empty());
+                let has_model_text = cleaned_model_text.is_some();
+                let reply_text = cleaned_model_text.unwrap_or_else(|| {
+                    if tool_summaries.is_empty() {
+                        "รับทราบครับ".to_string()
+                    } else {
+                        tool_summaries.join(" ")
+                    }
+                });
+
+                if tool_summaries.is_empty() || has_model_text {
+                    watson.push_log("WATSON", reply_text.clone(), LogTone::Info);
+                }
+                audio.speak(&reply_text);
+                watson.record_turn(resp.original_prompt, reply_text);
                 watson.status = WatsonStatus::Speaking;
-                watson.idle_countdown = Some(Timer::from_seconds(1.8, TimerMode::Once));
-                watson.push_log(
-                    "WATSON:holo.collapse",
-                    "Reassembling astrolabe shells to nominal geometry.",
-                    LogTone::Tool,
-                );
+                watson.idle_countdown = Some(Timer::from_seconds(2.0, TimerMode::Once));
             }
-            WatsonToolCall::Reset => {
-                holo.reset_pose();
-                watson.last_tool = Some("holo.reset".to_string());
-                watson.status = WatsonStatus::Speaking;
-                watson.idle_countdown = Some(Timer::from_seconds(1.8, TimerMode::Once));
-                watson.push_log(
-                    "WATSON:holo.reset",
-                    "Resetting rotation, explode factor, and projection origin.",
-                    LogTone::Tool,
-                );
-            }
-            WatsonToolCall::SetOpticsMode { mode } => {
-                holo.optics_mode = mode;
-                let (tool, reply) = match mode {
-                    OpticsMode::Monitor => ("optics.monitor", "Switched optics to Monitor Mode."),
-                    OpticsMode::PeppersGhost => (
-                        "optics.peppers_ghost",
-                        "Switched optics to Pepper's Ghost Mode (press Esc or P to exit).",
-                    ),
-                };
-                watson.last_tool = Some(tool.to_string());
-                watson.status = WatsonStatus::Speaking;
-                watson.idle_countdown = Some(Timer::from_seconds(1.8, TimerMode::Once));
-                watson.push_log(format!("WATSON:{tool}"), reply, LogTone::Tool);
-            }
-            WatsonToolCall::SetState { state } => {
-                watson.status = state;
-                watson.last_tool = Some("watson.state".to_string());
+            Err(err) => {
+                watson.push_log("GEMINI ERR", err, LogTone::Error);
+                // If Gemini is offline and the text matches a local command, run local fallback.
+                if resp.allow_local_fallback {
+                    let fallback_call = parse_command(&resp.original_prompt);
+                    if !matches!(fallback_call, WatsonToolCall::Unknown { .. }) {
+                        dispatch_local_command(
+                            &resp.original_prompt,
+                            &mut watson,
+                            &mut holo,
+                            &mut vision,
+                            &mut memory,
+                            &audio,
+                        );
+                        continue;
+                    }
+                }
+                watson.status = WatsonStatus::Idle;
                 watson.idle_countdown = None;
-                watson.push_log(
-                    "WATSON:state",
-                    format!("WATSON core state locked to {}.", state.label()),
-                    LogTone::Tool,
-                );
-            }
-            WatsonToolCall::Help => {
-                watson.last_tool = Some("watson.help".to_string());
-                watson.status = WatsonStatus::Speaking;
-                watson.idle_countdown = Some(Timer::from_seconds(1.8, TimerMode::Once));
-                watson.push_log(
-                    "WATSON:help",
-                    "Commands: explode [0..1], collapse, reset, mode:peppers_ghost, mode:monitor, state:idle|listening|speaking.",
-                    LogTone::Info,
-                );
-            }
-            WatsonToolCall::Unknown { raw } => {
-                watson.last_tool = Some("watson.unrecognized".to_string());
-                watson.status = WatsonStatus::Listening;
-                watson.idle_countdown = Some(Timer::from_seconds(1.5, TimerMode::Once));
-                watson.push_log(
-                    "WATSON",
-                    format!(
-                        "Unrecognized command '{}'. Try: explode, collapse, reset, mode:peppers_ghost, mode:monitor.",
-                        raw
-                    ),
-                    LogTone::Error,
-                );
             }
         }
     }
@@ -260,6 +1188,7 @@ fn tick_watson_idle_timer(time: Res<Time>, mut watson: ResMut<WatsonState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::DEFAULT_PERSONA_TEXT;
 
     #[test]
     fn parses_core_holo_commands() {
@@ -285,6 +1214,18 @@ mod tests {
                 mode: OpticsMode::Monitor
             }
         );
+        assert_eq!(
+            parse_command("remember ชอบสีทอง"),
+            WatsonToolCall::RememberFact {
+                fact: "ชอบสีทอง".to_string()
+            }
+        );
+        assert_eq!(
+            parse_command("forget สีทอง"),
+            WatsonToolCall::ForgetFact {
+                keyword: "สีทอง".to_string()
+            }
+        );
     }
 
     #[test]
@@ -297,5 +1238,175 @@ mod tests {
             parse_command("explode:-0.25"),
             WatsonToolCall::Explode { factor: 0.0 }
         );
+    }
+
+    #[test]
+    fn parses_dotenv_lines_with_quotes_and_comments() {
+        assert_eq!(DEFAULT_GEMINI_MODEL, "gemini-3.5-flash-lite");
+        let sample = r#"
+            # Comment line
+            GEMINI_API_KEY="AIzaTestKey123"
+            export GEMINI_MODEL='gemini-3.5-flash-lite'
+        "#;
+        let parsed = parse_dotenv_content(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                ("GEMINI_API_KEY".to_string(), "AIzaTestKey123".to_string()),
+                (
+                    "GEMINI_MODEL".to_string(),
+                    "gemini-3.5-flash-lite".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_gemini_audio_inline_data_payload_with_base64_wav() {
+        let normalized = crate::audio::normalize_and_gate_audio(
+            &[0.0, 0.05, -0.05, 0.1],
+            crate::audio::TARGET_SAMPLE_RATE,
+        );
+        let wav = crate::audio::encode_pcm16_wav(&normalized, crate::audio::TARGET_SAMPLE_RATE);
+        let history = vec![("hello".to_string(), "ready".to_string())];
+        let payload = build_gemini_audio_payload(&wav, &history, DEFAULT_PERSONA_TEXT);
+
+        let contents = payload["contents"]
+            .as_array()
+            .expect("contents must be an array");
+        assert_eq!(contents.len(), 3);
+
+        let sys_text = payload["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .expect("systemInstruction text");
+        assert!(sys_text.contains("WATSON"));
+
+        let audio_part = &contents[2]["parts"][0]["inlineData"];
+        assert_eq!(audio_part["mimeType"].as_str(), Some("audio/wav"));
+        let b64 = audio_part["data"]
+            .as_str()
+            .expect("inlineData.data must be base64 string");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64");
+        assert_eq!(decoded, wav);
+        assert_eq!(&decoded[0..4], b"RIFF");
+        assert_eq!(&decoded[8..12], b"WAVE");
+
+        let decls = payload["tools"][0]["functionDeclarations"]
+            .as_array()
+            .expect("functionDeclarations array");
+        assert_eq!(decls.len(), 8);
+    }
+
+    #[test]
+    fn parses_gemini_function_calls_and_reply_text() {
+        let sample = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "functionCall": { "name": "set_explode", "args": { "factor": 0.75 } } },
+                        { "functionCall": { "name": "set_optics_mode", "args": { "mode": "peppers_ghost" } } },
+                        { "functionCall": { "name": "set_motion_pause", "args": { "paused": true } } },
+                        { "functionCall": { "name": "toggle_preview", "args": { "visible": false } } },
+                        { "functionCall": { "name": "recenter_head", "args": {} } },
+                        { "functionCall": { "name": "reset_view", "args": {} } },
+                        { "functionCall": { "name": "remember_fact", "args": { "fact": "ชื่อผู้ใช้งานคือ Sintrea" } } },
+                        { "functionCall": { "name": "forget_fact", "args": { "keyword": "ชั่วคราว" } } },
+                        { "text": "แยกชิ้นส่วน Astrolabe 75% และบันทึกความจำให้แล้วครับ" }
+                    ]
+                }
+            }]
+        });
+
+        let parsed = parse_gemini_response(&sample).expect("expected valid Gemini reply");
+        assert_eq!(
+            parsed.text.as_deref(),
+            Some("แยกชิ้นส่วน Astrolabe 75% และบันทึกความจำให้แล้วครับ")
+        );
+        assert_eq!(
+            parsed.tool_calls,
+            vec![
+                WatsonToolCall::Explode { factor: 0.75 },
+                WatsonToolCall::SetOpticsMode {
+                    mode: OpticsMode::PeppersGhost
+                },
+                WatsonToolCall::SetMotionPause { paused: true },
+                WatsonToolCall::TogglePreview { visible: false },
+                WatsonToolCall::RecenterHead,
+                WatsonToolCall::Reset,
+                WatsonToolCall::RememberFact {
+                    fact: "ชื่อผู้ใช้งานคือ Sintrea".to_string()
+                },
+                WatsonToolCall::ForgetFact {
+                    keyword: "ชั่วคราว".to_string()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn handles_gemini_api_error_payload_cleanly() {
+        let err_json = json!({
+            "error": {
+                "code": 401,
+                "message": "API key not valid."
+            }
+        });
+        let err = parse_gemini_response(&err_json).expect_err("expected API error");
+        assert_eq!(err, "API key not valid.");
+    }
+
+    #[test]
+    fn builds_multi_turn_contents_payload_preserving_order_and_roles() {
+        let mut state = WatsonState::default();
+        for i in 1..=12 {
+            state.record_turn(format!("คำถาม {i}"), format!("คำตอบ {i}"));
+        }
+        assert_eq!(state.history_turns(), MAX_CONVERSATION_TURNS);
+        assert_eq!(state.history[0].0, "คำถาม 3");
+        assert_eq!(state.history[9].0, "คำถาม 12");
+
+        let payload = build_gemini_payload("คำถามต่อเนื่อง", &state.history, DEFAULT_PERSONA_TEXT);
+        let contents = payload["contents"]
+            .as_array()
+            .expect("contents must be an array");
+        assert_eq!(contents.len(), MAX_CONVERSATION_TURNS * 2 + 1);
+        assert_eq!(contents[0]["role"].as_str(), Some("user"));
+        assert_eq!(contents[0]["parts"][0]["text"].as_str(), Some("คำถาม 3"));
+        assert_eq!(contents[1]["role"].as_str(), Some("model"));
+        assert_eq!(contents[1]["parts"][0]["text"].as_str(), Some("คำตอบ 3"));
+        assert_eq!(contents[20]["role"].as_str(), Some("user"));
+        assert_eq!(
+            contents[20]["parts"][0]["text"].as_str(),
+            Some("คำถามต่อเนื่อง")
+        );
+
+        state.clear_chat();
+        assert_eq!(state.history_turns(), 0);
+        assert!(state.log.is_empty());
+    }
+
+    #[test]
+    fn strips_trailing_chatbot_fluff_phrases() {
+        assert_eq!(
+            trim_chatbot_fluff(
+                "แยกชิ้นส่วน 70 เปอร์เซ็นต์ครับ มีเรื่องอะไรให้ผมช่วยดูแลเพิ่มเติมไหมครับ?"
+            ),
+            "แยกชิ้นส่วน 70 เปอร์เซ็นต์ครับ"
+        );
+        assert_eq!(
+            trim_chatbot_fluff(
+                "Rust ใช้ระบบ Ownership จัดการหน่วยความจำโดยไม่ต้องใช้ GC ครับ หากสงสัยถามได้เลยครับ ยินดีครับ"
+            ),
+            "Rust ใช้ระบบ Ownership จัดการหน่วยความจำโดยไม่ต้องใช้ GC ครับ"
+        );
+        assert_eq!(
+            trim_chatbot_fluff("Exploded to 70%. Let me know if you need anything else!"),
+            "Exploded to 70%."
+        );
+        // Never collapse a standalone short reply to an empty string.
+        assert_eq!(trim_chatbot_fluff("ยินดีครับ"), "ยินดีครับ");
     }
 }

@@ -1,3 +1,4 @@
+use crate::audio::AudioState;
 use crate::optics::HoloState;
 use crate::watson::{WatsonState, WatsonStatus};
 use bevy::asset::RenderAssetUsages;
@@ -481,6 +482,7 @@ fn animate_astrolabe(
     time: Res<Time>,
     holo: Res<HoloState>,
     watson: Res<WatsonState>,
+    audio: Res<AudioState>,
     core_mats: Res<CoreMaterials>,
     mut clock: ResMut<AstrolabeClock>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -517,7 +519,13 @@ fn animate_astrolabe(
     }
 
     let t = clock.elapsed;
-    let (pulse, base_spin, outer_col, inner_col, halo_col) = match watson.status {
+    let voice_rms = audio.rms_level.clamp(0.0, 1.0);
+    let core_status = if audio.is_recording || audio.vad_speech_detected {
+        WatsonStatus::Listening
+    } else {
+        watson.status
+    };
+    let (pulse, base_spin, outer_col, inner_col, halo_col) = match core_status {
         WatsonStatus::Idle => (
             if holo.motion_paused {
                 1.0
@@ -533,9 +541,9 @@ fn animate_astrolabe(
             if holo.motion_paused {
                 1.08
             } else {
-                1.06 + (t * 8.4).sin() * 0.09
+                1.06 + (t * 8.4).sin() * 0.08 + voice_rms * 0.38
             },
-            0.85,
+            0.85 + voice_rms * 2.4,
             BRIGHT_CYAN,
             IVORY,
             CYAN,

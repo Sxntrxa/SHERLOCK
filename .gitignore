@@ -2,6 +2,10 @@
 /target/
 **/*.rs.bk
 
+# Environment secrets
+.env
+.env.local
+
 # Optional local ONNX models
 /models/*.onnx
 

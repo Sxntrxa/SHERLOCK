@@ -1,3 +1,4 @@
+use crate::vision::VisionState;
 use bevy::camera::primitives::Frustum;
 use bevy::camera::{CameraProjection, Projection, SubCameraView};
 use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
@@ -21,10 +22,12 @@ pub enum OpticsMode {
 pub struct HoloState {
     pub optics_mode: OpticsMode,
     pub motion_paused: bool,
+    pub parallax_strength: f32,
     pub target_rot_x: f32,
     pub target_rot_y: f32,
     pub current_rot_x: f32,
     pub current_rot_y: f32,
+    pub angular_velocity: Vec2,
     pub target_explode: f32,
     pub current_explode: f32,
     pub target_scale: f32,
@@ -39,10 +42,12 @@ impl Default for HoloState {
         Self {
             optics_mode: OpticsMode::Monitor,
             motion_paused: false,
+            parallax_strength: 1.0,
             target_rot_x: 0.16,
             target_rot_y: -0.32,
             current_rot_x: 0.16,
             current_rot_y: -0.32,
+            angular_velocity: Vec2::ZERO,
             target_explode: 0.0,
             current_explode: 0.0,
             target_scale: 1.0,
@@ -58,6 +63,12 @@ impl HoloState {
     pub fn rotate_by(&mut self, delta_yaw: f32, delta_pitch: f32) {
         self.target_rot_y += delta_yaw;
         self.target_rot_x = (self.target_rot_x + delta_pitch).clamp(-1.48, 1.48);
+        // Feed a capped velocity pulse so quick gestures coast smoothly into rest.
+        let impulse = Vec2::new(delta_yaw * 9.0, delta_pitch * 7.5);
+        self.angular_velocity = self
+            .angular_velocity
+            .lerp(impulse, 0.42)
+            .clamp_length_max(4.2);
     }
 
     pub fn set_explode(&mut self, factor: f32) {
@@ -80,6 +91,7 @@ impl HoloState {
     pub fn reset_pose(&mut self) {
         self.target_rot_x = 0.16;
         self.target_rot_y = -0.32;
+        self.angular_velocity = Vec2::ZERO;
         self.target_explode = 0.0;
         self.target_scale = 1.0;
         if !self.camera_tracking_active {
@@ -250,6 +262,7 @@ fn spawn_holo_camera(mut commands: Commands) {
 fn handle_keyboard_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
     mut holo: ResMut<HoloState>,
+    mut vision: ResMut<VisionState>,
     mut contexts: EguiContexts,
 ) {
     let wants_keyboard = contexts
@@ -271,6 +284,10 @@ fn handle_keyboard_shortcuts(
             OpticsMode::Monitor => OpticsMode::PeppersGhost,
             OpticsMode::PeppersGhost => OpticsMode::Monitor,
         };
+    }
+
+    if keys.just_pressed(KeyCode::KeyV) && holo.optics_mode == OpticsMode::Monitor {
+        vision.preview_visible = !vision.preview_visible;
     }
 
     if keys.just_pressed(KeyCode::KeyR) {
@@ -354,17 +371,30 @@ fn step_holo_smoothing(
     mut holo: ResMut<HoloState>,
 ) {
     let dt = time.delta_secs().min(0.05);
-    let smooth = 1.0 - (-10.0 * dt).exp();
+    let rot_smooth = 1.0 - (-8.5 * dt).exp();
+    let geom_smooth = 1.0 - (-10.0 * dt).exp();
     let head_smooth = 1.0 - (-12.0 * dt).exp();
 
-    if !buttons.pressed(MouseButton::Left) && !holo.motion_paused {
+    if holo.motion_paused {
+        holo.angular_velocity = Vec2::ZERO;
+    } else if !buttons.pressed(MouseButton::Left) {
+        if holo.angular_velocity.length_squared() > 1e-5 {
+            holo.target_rot_y += holo.angular_velocity.x * dt;
+            holo.target_rot_x =
+                (holo.target_rot_x + holo.angular_velocity.y * dt).clamp(-1.48, 1.48);
+            let decay = (-6.5 * dt).exp();
+            holo.angular_velocity *= decay;
+            if holo.angular_velocity.length() < 0.01 {
+                holo.angular_velocity = Vec2::ZERO;
+            }
+        }
         holo.target_rot_y += 0.14 * dt;
     }
 
-    holo.current_rot_x = holo.current_rot_x.lerp(holo.target_rot_x, smooth);
-    holo.current_rot_y = holo.current_rot_y.lerp(holo.target_rot_y, smooth);
-    holo.current_explode = holo.current_explode.lerp(holo.target_explode, smooth);
-    holo.current_scale = holo.current_scale.lerp(holo.target_scale, smooth);
+    holo.current_rot_x = holo.current_rot_x.lerp(holo.target_rot_x, rot_smooth);
+    holo.current_rot_y = holo.current_rot_y.lerp(holo.target_rot_y, rot_smooth);
+    holo.current_explode = holo.current_explode.lerp(holo.target_explode, geom_smooth);
+    holo.current_scale = holo.current_scale.lerp(holo.target_scale, geom_smooth);
     holo.current_head = holo.current_head.lerp(holo.target_head, head_smooth);
 }
 
@@ -386,10 +416,11 @@ fn sync_off_axis_camera(
 
     // Pepper's Ghost reflection inverts horizontal parallax relative to the viewer.
     let x_sign = if is_ghost { -1.0 } else { 1.0 };
+    let strength = holo.parallax_strength.clamp(0.0, 2.5);
     let eye = Vec3::new(
-        holo.current_head.x * 1.75 * x_sign,
-        holo.current_head.y * 1.25,
-        (6.6 + holo.current_head.z * 1.5).clamp(3.0, 10.5),
+        holo.current_head.x * 1.75 * x_sign * strength,
+        holo.current_head.y * 1.25 * strength,
+        (6.6 + holo.current_head.z * 1.5 * strength).clamp(3.0, 10.5),
     );
 
     transform.translation = eye;
