@@ -1,0 +1,9 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Optional local ONNX models
+/models/*.onnx
+
+# OS
+.DS_Store
