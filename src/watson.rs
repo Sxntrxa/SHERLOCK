@@ -1,7 +1,7 @@
 use crate::astrolabe::SceneInspectorState;
 use crate::audio::AudioState;
 use crate::memory::MemoryState;
-use crate::omnicron::{OmnicronState, MAX_HOLOGRAM_CARDS};
+use crate::omnicron::{HologramFocusContext, OmnicronState, MAX_HOLOGRAM_CARDS};
 use crate::optics::{HoloState, OpticsMode, ZOOM_MAX, ZOOM_MIN};
 use crate::vision::VisionState;
 use base64::Engine;
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
 use std::thread;
@@ -53,9 +54,20 @@ pub enum WatsonToolCall {
     },
     FocusHologram { index: usize },
     ClearHolograms,
+    SaveVaultNote {
+        title: String,
+        content: String,
+        tags: Vec<String>,
+    },
     SetZoom { level: f32 },
     SetLayerVisibility { layer: String, visible: bool },
     InspectPart { part_name: String },
+    LaunchApp { app_name: String },
+    SetSystemVolume {
+        percent: Option<u8>,
+        mute: Option<bool>,
+    },
+    SwitchWorkspace { target: String },
     SetState { state: WatsonStatus },
     Help,
     Unknown { raw: String },
@@ -113,6 +125,7 @@ struct GeminiWorkerRequest {
     input: GeminiInput,
     history: Vec<(String, String)>,
     system_instruction: String,
+    hologram_context: Option<HologramFocusContext>,
 }
 
 struct GeminiWorkerResponse {
@@ -354,6 +367,67 @@ pub fn parse_command(input: &str) -> WatsonToolCall {
         }
     }
 
+    if lower.starts_with("save_note ") || lower.starts_with("save_note:") {
+        let rest = trimmed["save_note".len()..]
+            .trim_start_matches([':', ' '])
+            .trim();
+        if let Some((t, c)) = rest.split_once('|') {
+            let title = t.trim().to_string();
+            let content = c.trim().to_string();
+            if !title.is_empty() && !content.is_empty() {
+                return WatsonToolCall::SaveVaultNote {
+                    title,
+                    content,
+                    tags: Vec::new(),
+                };
+            }
+        }
+    }
+
+    if lower.starts_with("launch ") || lower.starts_with("open ") {
+        let prefix_len = if lower.starts_with("launch ") { 7 } else { 5 };
+        let app_name = trimmed[prefix_len..].trim();
+        if !app_name.is_empty() {
+            return WatsonToolCall::LaunchApp {
+                app_name: app_name.to_string(),
+            };
+        }
+    }
+
+    if lower.starts_with("volume ") || lower.starts_with("vol ") {
+        let prefix_len = if lower.starts_with("volume ") { 7 } else { 4 };
+        let arg = lower[prefix_len..].trim();
+        if arg == "mute" || arg == "off" {
+            return WatsonToolCall::SetSystemVolume {
+                percent: None,
+                mute: Some(true),
+            };
+        }
+        if arg == "unmute" || arg == "on" {
+            return WatsonToolCall::SetSystemVolume {
+                percent: None,
+                mute: Some(false),
+            };
+        }
+        let cleaned = arg.trim_end_matches('%');
+        if let Ok(val) = cleaned.parse::<f32>() {
+            return WatsonToolCall::SetSystemVolume {
+                percent: Some(val.round().clamp(0.0, 100.0) as u8),
+                mute: None,
+            };
+        }
+    }
+
+    if lower.starts_with("workspace ") || lower.starts_with("ws ") {
+        let prefix_len = if lower.starts_with("workspace ") { 10 } else { 3 };
+        let target = lower[prefix_len..].trim();
+        if !target.is_empty() {
+            return WatsonToolCall::SwitchWorkspace {
+                target: target.to_string(),
+            };
+        }
+    }
+
     match lower.as_str() {
         "collapse" | "assemble" | "close" => WatsonToolCall::Collapse,
         "reset" | "center" | "home" => WatsonToolCall::Reset,
@@ -576,6 +650,74 @@ fn gemini_tools_declaration() -> Value {
                     },
                     "required": ["part_name"]
                 }
+            },
+            {
+                "name": "save_vault_note",
+                "description": "Create and save a new Markdown note into 01 OMNICRON (:3005) or the Local Vault fallback when the user dictates or asks to record a note.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "title": {
+                            "type": "STRING",
+                            "description": "Concise title for the note."
+                        },
+                        "content": {
+                            "type": "STRING",
+                            "description": "Body content of the note."
+                        },
+                        "tags": {
+                            "type": "ARRAY",
+                            "items": { "type": "STRING" },
+                            "description": "Optional list of short tags."
+                        }
+                    },
+                    "required": ["title", "content"]
+                }
+            },
+            {
+                "name": "launch_app",
+                "description": "Launch an approved desktop application from the strict SHERLOCK whitelist (code, firefox, google-chrome, nemo, guake, gnome-terminal, spotify).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "app_name": {
+                            "type": "STRING",
+                            "description": "Allowed app name: code, firefox, google-chrome, nemo, guake, gnome-terminal, or spotify."
+                        }
+                    },
+                    "required": ["app_name"]
+                }
+            },
+            {
+                "name": "set_system_volume",
+                "description": "Adjust the Linux desktop audio output volume (0 to 100 percent) or toggle mute.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "percent": {
+                            "type": "INTEGER",
+                            "description": "Optional target volume percentage from 0 to 100."
+                        },
+                        "mute": {
+                            "type": "BOOLEAN",
+                            "description": "Optional mute flag (true to mute, false to unmute)."
+                        }
+                    }
+                }
+            },
+            {
+                "name": "switch_workspace",
+                "description": "Switch the Linux desktop workspace to next, prev, or workspace index 1 through 4.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "target": {
+                            "type": "STRING",
+                            "description": "Workspace target: 'next', 'prev', or '1', '2', '3', '4'."
+                        }
+                    },
+                    "required": ["target"]
+                }
             }
         ]
     }])
@@ -596,6 +738,37 @@ fn history_to_contents(history: &[(String, String)]) -> Vec<Value> {
     contents
 }
 
+pub fn build_hologram_context_parts(ctx: &HologramFocusContext) -> Vec<Value> {
+    let mut parts = Vec::with_capacity(2);
+    let body = if ctx.text_body.trim().is_empty() {
+        "(visual hologram item; inspect attached image if present)".to_string()
+    } else {
+        ctx.text_body.clone()
+    };
+    let header = format!(
+        "[FOCUSED HOLOGRAM #{} | {} | Title: \"{}\" | Source: {}]\n{}",
+        ctx.index,
+        ctx.kind.tag(),
+        ctx.title,
+        ctx.source_label,
+        body
+    );
+    parts.push(json!({ "text": header }));
+
+    if let Some(media) = &ctx.inline_media {
+        if !media.bytes.is_empty() {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&media.bytes);
+            parts.push(json!({
+                "inlineData": {
+                    "mimeType": media.mime_type,
+                    "data": b64
+                }
+            }));
+        }
+    }
+    parts
+}
+
 fn wrap_gemini_request(contents: Vec<Value>, system_instruction: &str) -> Value {
     json!({
         "systemInstruction": {
@@ -607,7 +780,7 @@ fn wrap_gemini_request(contents: Vec<Value>, system_instruction: &str) -> Value 
         "tools": gemini_tools_declaration(),
         "generationConfig": {
             "temperature": 0.35,
-            "maxOutputTokens": 360
+            "maxOutputTokens": 480
         }
     })
 }
@@ -616,11 +789,17 @@ pub fn build_gemini_payload(
     prompt: &str,
     history: &[(String, String)],
     system_instruction: &str,
+    hologram_ctx: Option<&HologramFocusContext>,
 ) -> Value {
     let mut contents = history_to_contents(history);
+    let mut parts = Vec::with_capacity(3);
+    if let Some(ctx) = hologram_ctx {
+        parts.extend(build_hologram_context_parts(ctx));
+    }
+    parts.push(json!({ "text": prompt }));
     contents.push(json!({
         "role": "user",
-        "parts": [{ "text": prompt }]
+        "parts": parts
     }));
     wrap_gemini_request(contents, system_instruction)
 }
@@ -629,22 +808,26 @@ pub fn build_gemini_audio_payload(
     wav_bytes: &[u8],
     history: &[(String, String)],
     system_instruction: &str,
+    hologram_ctx: Option<&HologramFocusContext>,
 ) -> Value {
     let mut contents = history_to_contents(history);
     let encoded_wav = base64::engine::general_purpose::STANDARD.encode(wav_bytes);
+    let mut parts = Vec::with_capacity(4);
+    if let Some(ctx) = hologram_ctx {
+        parts.extend(build_hologram_context_parts(ctx));
+    }
+    parts.push(json!({
+        "inlineData": {
+            "mimeType": "audio/wav",
+            "data": encoded_wav
+        }
+    }));
+    parts.push(json!({
+        "text": "Listen to the user's speech. If a FOCUSED HOLOGRAM is attached above, use its text or image to answer directly. Call tool function(s) only when requested to control SHERLOCK, desktop apps/volume/workspace, vault notes, or memory. Answer concisely with zero chatbot filler."
+    }));
     contents.push(json!({
         "role": "user",
-        "parts": [
-            {
-                "inlineData": {
-                    "mimeType": "audio/wav",
-                    "data": encoded_wav
-                }
-            },
-            {
-                "text": "Listen to the user's speech. Call tool function(s) only if they ask to control SHERLOCK or manage memory. Answer directly with zero chatbot filler or trailing questions, following the persona rules."
-            }
-        ]
+        "parts": parts
     }));
     wrap_gemini_request(contents, system_instruction)
 }
@@ -898,7 +1081,269 @@ fn parse_function_call(fc: &Value) -> Option<WatsonToolCall> {
                 .to_string();
             Some(WatsonToolCall::InspectPart { part_name })
         }
+        "save_vault_note" => {
+            let title = args
+                .and_then(|a| a.get("title"))
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
+            let content = args
+                .and_then(|a| a.get("content"))
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
+            if title.is_empty() || content.is_empty() {
+                return None;
+            }
+            let tags = args
+                .and_then(|a| a.get("tags"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| t.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(WatsonToolCall::SaveVaultNote {
+                title,
+                content,
+                tags,
+            })
+        }
+        "launch_app" => {
+            let app_name = args
+                .and_then(|a| a.get("app_name"))
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
+            if app_name.is_empty() {
+                None
+            } else {
+                Some(WatsonToolCall::LaunchApp { app_name })
+            }
+        }
+        "set_system_volume" => {
+            let percent = args
+                .and_then(|a| a.get("percent"))
+                .and_then(|v| v.as_f64())
+                .map(|v| v.round().clamp(0.0, 100.0) as u8);
+            let mute = args.and_then(|a| a.get("mute")).and_then(|v| v.as_bool());
+            if percent.is_none() && mute.is_none() {
+                None
+            } else {
+                Some(WatsonToolCall::SetSystemVolume { percent, mute })
+            }
+        }
+        "switch_workspace" => {
+            let target = args
+                .and_then(|a| a.get("target"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.trim().to_string())
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })?;
+            if target.is_empty() {
+                None
+            } else {
+                Some(WatsonToolCall::SwitchWorkspace { target })
+            }
+        }
         _ => None,
+    }
+}
+
+/// Strictly resolves an app name against the approved SHERLOCK desktop whitelist.
+/// Returns (binary_name, display_name) only for compile-time static allowlisted entries.
+pub fn resolve_whitelisted_app(raw: &str) -> Option<(&'static str, &'static str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(';')
+        || trimmed.contains('|')
+        || trimmed.contains('&')
+        || trimmed.contains('$')
+        || trimmed.contains('`')
+    {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "code" | "vscode" | "vs code" => Some(("code", "VS Code")),
+        "firefox" => Some(("firefox", "Firefox")),
+        "google-chrome" | "chrome" => Some(("google-chrome", "Google Chrome")),
+        "nemo" | "files" | "file manager" => Some(("nemo", "Nemo")),
+        "guake" => Some(("guake", "Guake")),
+        "gnome-terminal" | "terminal" => Some(("gnome-terminal", "Terminal")),
+        "spotify" => Some(("spotify", "Spotify")),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTarget {
+    Next,
+    Prev,
+    Index(u8),
+}
+
+pub fn parse_workspace_target(raw: &str) -> Option<WorkspaceTarget> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let cleaned = lower
+        .strip_prefix("workspace ")
+        .or_else(|| lower.strip_prefix("desktop "))
+        .unwrap_or(&lower)
+        .trim();
+    match cleaned {
+        "next" | "right" => Some(WorkspaceTarget::Next),
+        "prev" | "previous" | "left" => Some(WorkspaceTarget::Prev),
+        "1" => Some(WorkspaceTarget::Index(1)),
+        "2" => Some(WorkspaceTarget::Index(2)),
+        "3" => Some(WorkspaceTarget::Index(3)),
+        "4" => Some(WorkspaceTarget::Index(4)),
+        _ => None,
+    }
+}
+
+fn run_desktop_cmd_ok(bin: &str, args: &[&str]) -> bool {
+    Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn execute_launch_app(app_name: &str) -> Result<String, String> {
+    let Some((bin, display)) = resolve_whitelisted_app(app_name) else {
+        return Err(format!(
+            "ไม่อนุญาตให้เปิดแอป '{}' (อยู่นอก Whitelist ครับ)",
+            app_name.trim()
+        ));
+    };
+
+    match Command::new(bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => Ok(format!("เปิด {display} ให้แล้วครับ")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("ไม่พบแอป {display} ({bin}) ในเครื่องครับ"))
+        }
+        Err(err) => Err(format!("เปิด {display} ไม่สำเร็จ: {err}")),
+    }
+}
+
+fn execute_system_volume(percent: Option<u8>, mute: Option<bool>) -> Result<String, String> {
+    let mut actions = Vec::new();
+
+    if let Some(is_mute) = mute {
+        let flag = if is_mute { "1" } else { "0" };
+        let ok = run_desktop_cmd_ok("pactl", &["set-sink-mute", "@DEFAULT_SINK@", flag])
+            || run_desktop_cmd_ok("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", flag]);
+        if !ok {
+            return Err("ไม่สามารถควบคุมการปิดเสียงผ่าน pactl หรือ wpctl ได้ครับ".to_string());
+        }
+        actions.push(if is_mute {
+            "ปิดเสียงระบบ".to_string()
+        } else {
+            "เปิดเสียงระบบ".to_string()
+        });
+    }
+
+    if let Some(pct) = percent {
+        let clamped = pct.min(100);
+        let pct_arg = format!("{clamped}%");
+        let ok = run_desktop_cmd_ok("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &pct_arg])
+            || run_desktop_cmd_ok("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &pct_arg]);
+        if !ok {
+            return Err("ไม่สามารถปรับระดับเสียงผ่าน pactl หรือ wpctl ได้ครับ".to_string());
+        }
+        actions.push(format!("ปรับระดับเสียงเป็น {clamped} เปอร์เซ็นต์"));
+    }
+
+    if actions.is_empty() {
+        Err("กรุณาระบุระดับเสียง (0-100) หรือสั่งปิดเสียงครับ".to_string())
+    } else {
+        Ok(format!("{}แล้วครับ", actions.join("และ")))
+    }
+}
+
+fn query_wmctrl_workspace_state() -> Option<(usize, usize)> {
+    let output = Command::new("wmctrl")
+        .arg("-d")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut count = 0usize;
+    let mut active = 0usize;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(idx_str) = parts.next() else {
+            continue;
+        };
+        let Some(marker) = parts.next() else {
+            continue;
+        };
+        if let Ok(idx) = idx_str.parse::<usize>() {
+            count += 1;
+            if marker == "*" {
+                active = idx;
+            }
+        }
+    }
+    (count > 0).then_some((active, count))
+}
+
+fn execute_switch_workspace(target_raw: &str) -> Result<String, String> {
+    let Some(target) = parse_workspace_target(target_raw) else {
+        return Err(format!(
+            "เป้าหมาย Workspace '{}' ไม่ถูกต้อง (ใช้ได้เฉพาะ next, prev หรือ 1 ถึง 4 ครับ)",
+            target_raw.trim()
+        ));
+    };
+
+    let (ok, reply) = match target {
+        WorkspaceTarget::Index(n) => {
+            let idx = (n - 1).to_string();
+            let ok = run_desktop_cmd_ok("wmctrl", &["-s", &idx])
+                || run_desktop_cmd_ok("xdotool", &["set_desktop", &idx]);
+            (ok, format!("สลับไป Workspace {n} แล้วครับ"))
+        }
+        WorkspaceTarget::Next => {
+            let ok = if let Some((active, count)) = query_wmctrl_workspace_state() {
+                let next = ((active + 1) % count).to_string();
+                run_desktop_cmd_ok("wmctrl", &["-s", &next])
+            } else {
+                run_desktop_cmd_ok("xdotool", &["set_desktop", "--relative", "--", "1"])
+            };
+            (ok, "สลับไป Workspace ถัดไปแล้วครับ".to_string())
+        }
+        WorkspaceTarget::Prev => {
+            let ok = if let Some((active, count)) = query_wmctrl_workspace_state() {
+                let prev = ((active + count - 1) % count).to_string();
+                run_desktop_cmd_ok("wmctrl", &["-s", &prev])
+            } else {
+                run_desktop_cmd_ok("xdotool", &["set_desktop", "--relative", "--", "-1"])
+            };
+            (ok, "สลับไป Workspace ก่อนหน้าแล้วครับ".to_string())
+        }
+    };
+
+    if ok {
+        Ok(reply)
+    } else {
+        Err("ไม่สามารถสลับ Workspace ผ่าน wmctrl หรือ xdotool ได้ครับ".to_string())
     }
 }
 
@@ -940,12 +1385,18 @@ fn gemini_worker_loop(
     while let Ok(req) = req_rx.recv() {
         let (original_prompt, allow_local_fallback) = describe_worker_input(&req.input);
         let payload = match &req.input {
-            GeminiInput::Text(prompt) => {
-                build_gemini_payload(prompt, &req.history, &req.system_instruction)
-            }
-            GeminiInput::Audio { wav_bytes, .. } => {
-                build_gemini_audio_payload(wav_bytes, &req.history, &req.system_instruction)
-            }
+            GeminiInput::Text(prompt) => build_gemini_payload(
+                prompt,
+                &req.history,
+                &req.system_instruction,
+                req.hologram_context.as_ref(),
+            ),
+            GeminiInput::Audio { wav_bytes, .. } => build_gemini_audio_payload(
+                wav_bytes,
+                &req.history,
+                &req.system_instruction,
+                req.hologram_context.as_ref(),
+            ),
         };
         // Pass API key in x-goog-api-key header so URL error logs never expose secrets.
         let outcome = client
@@ -1135,6 +1586,27 @@ fn execute_tool_call(
                 false,
             )
         }
+        WatsonToolCall::SaveVaultNote {
+            title,
+            content,
+            tags,
+        } => {
+            if omnicron.request_save_note(title.clone(), content, tags) {
+                (
+                    "vault.save_note".to_string(),
+                    format!("กำลังบันทึกโน้ต '{}' ลงคลังให้ครับ", title),
+                    LogTone::Tool,
+                    false,
+                )
+            } else {
+                (
+                    "vault.save_note".to_string(),
+                    "ไม่สามารถส่งคำสั่งบันทึกโน้ตไปยังคลังได้ครับ".to_string(),
+                    LogTone::Error,
+                    false,
+                )
+            }
+        }
         WatsonToolCall::SetZoom { level } => {
             let clamped = level.clamp(ZOOM_MIN, ZOOM_MAX);
             holo.set_zoom(clamped);
@@ -1157,6 +1629,20 @@ fn execute_tool_call(
                 Err(msg) => ("scene.part".to_string(), msg, LogTone::Error, false),
             }
         }
+        WatsonToolCall::LaunchApp { app_name } => match execute_launch_app(&app_name) {
+            Ok(msg) => ("desktop.launch".to_string(), msg, LogTone::Tool, false),
+            Err(msg) => ("desktop.launch".to_string(), msg, LogTone::Error, false),
+        },
+        WatsonToolCall::SetSystemVolume { percent, mute } => {
+            match execute_system_volume(percent, mute) {
+                Ok(msg) => ("desktop.volume".to_string(), msg, LogTone::Tool, false),
+                Err(msg) => ("desktop.volume".to_string(), msg, LogTone::Error, false),
+            }
+        }
+        WatsonToolCall::SwitchWorkspace { target } => match execute_switch_workspace(&target) {
+            Ok(msg) => ("desktop.workspace".to_string(), msg, LogTone::Tool, false),
+            Err(msg) => ("desktop.workspace".to_string(), msg, LogTone::Error, false),
+        },
         WatsonToolCall::SetState { state } => {
             watson.status = state;
             (
@@ -1168,14 +1654,14 @@ fn execute_tool_call(
         }
         WatsonToolCall::Help => (
             "watson.help".to_string(),
-            "Local commands: explode [0..1], collapse, reset, zoom <0.4..2.5>, summon [query], focus <1..6|0>, clear_holo, layer <name|all> on|off, inspect <part|none>, mode:peppers_ghost, mode:monitor, pause, resume, preview:on|off, recenter, remember <fact>, forget <keyword>.".to_string(),
+            "Local commands: explode [0..1], collapse, reset, zoom <0.4..2.5>, summon [query], focus <1..6|0>, clear_holo, save_note <title> | <content>, layer <name|all> on|off, inspect <part|none>, launch <app>, volume <0..100|mute|unmute>, workspace <next|prev|1..4>, mode:peppers_ghost, mode:monitor, pause, resume, preview:on|off, recenter, remember <fact>, forget <keyword>.".to_string(),
             LogTone::Info,
             false,
         ),
         WatsonToolCall::Unknown { raw } => (
             "watson.unrecognized".to_string(),
             format!(
-                "ไม่รู้จักคำสั่ง '{}' ลองใช้ explode, zoom, summon, layer, inspect, reset หรือตั้ง GEMINI_API_KEY",
+                "ไม่รู้จักคำสั่ง '{}' ลองใช้ explode, zoom, summon, save_note, launch, volume, workspace, reset หรือตั้ง GEMINI_API_KEY",
                 raw
             ),
             LogTone::Error,
@@ -1246,6 +1732,7 @@ fn process_watson_prompts(
                 input: GeminiInput::Text(raw.to_string()),
                 history: watson.history.clone(),
                 system_instruction: memory.build_system_instruction(),
+                hologram_context: omnicron.focused_context(),
             };
             tx_lock
                 .lock()
@@ -1280,6 +1767,7 @@ fn process_watson_audio(
     mut audio_msgs: MessageReader<WatsonAudioMessage>,
     mut watson: ResMut<WatsonState>,
     memory: Res<MemoryState>,
+    omnicron: Res<OmnicronState>,
     audio: Res<AudioState>,
 ) {
     for msg in audio_msgs.read() {
@@ -1304,6 +1792,7 @@ fn process_watson_audio(
                 },
                 history: watson.history.clone(),
                 system_instruction: memory.build_system_instruction(),
+                hologram_context: omnicron.focused_context(),
             };
             tx_lock
                 .lock()
@@ -1549,7 +2038,7 @@ mod tests {
         );
         let wav = crate::audio::encode_pcm16_wav(&normalized, crate::audio::TARGET_SAMPLE_RATE);
         let history = vec![("hello".to_string(), "ready".to_string())];
-        let payload = build_gemini_audio_payload(&wav, &history, DEFAULT_PERSONA_TEXT);
+        let payload = build_gemini_audio_payload(&wav, &history, DEFAULT_PERSONA_TEXT, None);
 
         let contents = payload["contents"]
             .as_array()
@@ -1576,7 +2065,207 @@ mod tests {
         let decls = payload["tools"][0]["functionDeclarations"]
             .as_array()
             .expect("functionDeclarations array");
-        assert_eq!(decls.len(), 14);
+        assert_eq!(decls.len(), 18);
+    }
+
+    #[test]
+    fn builds_hologram_context_payload_for_note_and_inline_image() {
+        let note_ctx = HologramFocusContext {
+            index: 2,
+            title: "Architecture Spec".to_string(),
+            kind: crate::omnicron::VaultItemKind::Note,
+            source_label: "LOCAL VAULT".to_string(),
+            text_body: "SHERLOCK uses pure native Rust with Bevy.".to_string(),
+            inline_media: None,
+        };
+        let text_payload = build_gemini_payload(
+            "สรุปเอกสารนี้ให้หน่อย",
+            &[],
+            DEFAULT_PERSONA_TEXT,
+            Some(&note_ctx),
+        );
+        let parts = text_payload["contents"][0]["parts"]
+            .as_array()
+            .expect("user parts");
+        assert_eq!(parts.len(), 2);
+        let ctx_text = parts[0]["text"].as_str().expect("context text part");
+        assert!(ctx_text.contains("FOCUSED HOLOGRAM #2"));
+        assert!(ctx_text.contains("Architecture Spec"));
+        assert!(ctx_text.contains("pure native Rust"));
+        assert_eq!(parts[1]["text"].as_str(), Some("สรุปเอกสารนี้ให้หน่อย"));
+
+        let fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02];
+        let img_ctx = HologramFocusContext {
+            index: 1,
+            title: "Diagram.png".to_string(),
+            kind: crate::omnicron::VaultItemKind::Image,
+            source_label: "01 OMNICRON (:3005)".to_string(),
+            text_body: String::new(),
+            inline_media: Some(crate::omnicron::HologramInlineMedia {
+                mime_type: "image/png".to_string(),
+                bytes: fake_png.clone(),
+            }),
+        };
+        let img_payload = build_gemini_payload(
+            "ในรูปนี้มีอะไรบ้าง",
+            &[],
+            DEFAULT_PERSONA_TEXT,
+            Some(&img_ctx),
+        );
+        let img_parts = img_payload["contents"][0]["parts"]
+            .as_array()
+            .expect("multimodal parts");
+        assert_eq!(img_parts.len(), 3);
+        assert_eq!(
+            img_parts[1]["inlineData"]["mimeType"].as_str(),
+            Some("image/png")
+        );
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(img_parts[1]["inlineData"]["data"].as_str().unwrap())
+            .expect("valid base64 image");
+        assert_eq!(decoded, fake_png);
+
+        // Voice payload also carries both focused image inlineData and audio/wav inlineData.
+        let audio_payload =
+            build_gemini_audio_payload(b"RIFFtestWAVE", &[], DEFAULT_PERSONA_TEXT, Some(&img_ctx));
+        let audio_parts = audio_payload["contents"][0]["parts"]
+            .as_array()
+            .expect("audio multimodal parts");
+        assert_eq!(audio_parts.len(), 4);
+        assert_eq!(
+            audio_parts[1]["inlineData"]["mimeType"].as_str(),
+            Some("image/png")
+        );
+        assert_eq!(
+            audio_parts[2]["inlineData"]["mimeType"].as_str(),
+            Some("audio/wav")
+        );
+    }
+
+    #[test]
+    fn launch_app_whitelist_allows_known_apps_and_blocks_shell_injection() {
+        for (input, expected_bin) in [
+            ("code", "code"),
+            ("VSCode", "code"),
+            ("firefox", "firefox"),
+            ("google-chrome", "google-chrome"),
+            ("chrome", "google-chrome"),
+            ("nemo", "nemo"),
+            ("guake", "guake"),
+            ("gnome-terminal", "gnome-terminal"),
+            ("spotify", "spotify"),
+        ] {
+            let resolved = resolve_whitelisted_app(input)
+                .unwrap_or_else(|| panic!("expected whitelist to allow {input}"));
+            assert_eq!(resolved.0, expected_bin);
+        }
+
+        for blocked in [
+            "",
+            "sh",
+            "bash",
+            "/bin/sh",
+            "rm -rf /",
+            "code; ls",
+            "firefox && id",
+            "code | cat",
+            "$(whoami)",
+            "../code",
+            "curl",
+            "python3",
+        ] {
+            assert!(
+                resolve_whitelisted_app(blocked).is_none(),
+                "whitelist must reject '{blocked}'"
+            );
+            assert!(
+                execute_launch_app(blocked).is_err(),
+                "execute_launch_app must reject '{blocked}'"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_new_phase_4_tools_and_workspace_targets() {
+        let sample = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "name": "save_vault_note",
+                                "args": {
+                                    "title": "ไอเดีย SHERLOCK",
+                                    "content": "เพิ่มระบบ Telemetry บนแกนกลาง",
+                                    "tags": ["sherlock", "v4"]
+                                }
+                            }
+                        },
+                        { "functionCall": { "name": "launch_app", "args": { "app_name": "code" } } },
+                        { "functionCall": { "name": "set_system_volume", "args": { "percent": 135, "mute": false } } },
+                        { "functionCall": { "name": "switch_workspace", "args": { "target": "next" } } }
+                    ]
+                }
+            }]
+        });
+
+        let parsed = parse_gemini_response(&sample).expect("parse phase 4.2/4.3 tools");
+        assert_eq!(
+            parsed.tool_calls,
+            vec![
+                WatsonToolCall::SaveVaultNote {
+                    title: "ไอเดีย SHERLOCK".to_string(),
+                    content: "เพิ่มระบบ Telemetry บนแกนกลาง".to_string(),
+                    tags: vec!["sherlock".to_string(), "v4".to_string()],
+                },
+                WatsonToolCall::LaunchApp {
+                    app_name: "code".to_string(),
+                },
+                WatsonToolCall::SetSystemVolume {
+                    percent: Some(100),
+                    mute: Some(false),
+                },
+                WatsonToolCall::SwitchWorkspace {
+                    target: "next".to_string(),
+                },
+            ]
+        );
+
+        assert_eq!(parse_workspace_target("next"), Some(WorkspaceTarget::Next));
+        assert_eq!(parse_workspace_target("prev"), Some(WorkspaceTarget::Prev));
+        assert_eq!(parse_workspace_target("1"), Some(WorkspaceTarget::Index(1)));
+        assert_eq!(parse_workspace_target("4"), Some(WorkspaceTarget::Index(4)));
+        assert_eq!(parse_workspace_target("0"), None);
+        assert_eq!(parse_workspace_target("5"), None);
+        assert_eq!(parse_workspace_target("1; rm -rf /"), None);
+
+        assert_eq!(
+            parse_command("launch firefox"),
+            WatsonToolCall::LaunchApp {
+                app_name: "firefox".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_command("volume 65%"),
+            WatsonToolCall::SetSystemVolume {
+                percent: Some(65),
+                mute: None,
+            }
+        );
+        assert_eq!(
+            parse_command("volume mute"),
+            WatsonToolCall::SetSystemVolume {
+                percent: None,
+                mute: Some(true),
+            }
+        );
+        assert_eq!(
+            parse_command("workspace 2"),
+            WatsonToolCall::SwitchWorkspace {
+                target: "2".to_string(),
+            }
+        );
     }
 
     #[test]
@@ -1692,7 +2381,8 @@ mod tests {
         assert_eq!(state.history[0].0, "คำถาม 3");
         assert_eq!(state.history[9].0, "คำถาม 12");
 
-        let payload = build_gemini_payload("คำถามต่อเนื่อง", &state.history, DEFAULT_PERSONA_TEXT);
+        let payload =
+            build_gemini_payload("คำถามต่อเนื่อง", &state.history, DEFAULT_PERSONA_TEXT, None);
         let contents = payload["contents"]
             .as_array()
             .expect("contents must be an array");

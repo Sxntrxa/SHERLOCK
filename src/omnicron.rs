@@ -97,12 +97,29 @@ pub struct VaultItem {
     pub domain: String,
     pub tags: Vec<String>,
     pub summary: String,
+    pub full_text: String,
     pub size_label: String,
     pub created_at: String,
     pub pinned: bool,
     pub source_label: String,
     pub source: VaultSource,
     pub cached_preview_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HologramInlineMedia {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HologramFocusContext {
+    pub index: usize,
+    pub title: String,
+    pub kind: VaultItemKind,
+    pub source_label: String,
+    pub text_body: String,
+    pub inline_media: Option<HologramInlineMedia>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +130,8 @@ pub struct ActiveHologramCard {
     pub kind: VaultItemKind,
     pub source_label: String,
     pub summary: String,
+    pub full_text: String,
+    pub inline_media: Option<HologramInlineMedia>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +175,11 @@ enum WorkerCommand {
         query: Option<String>,
         limit: usize,
     },
+    SaveNote {
+        title: String,
+        content: String,
+        tags: Vec<String>,
+    },
 }
 
 enum WorkerEvent {
@@ -165,6 +189,9 @@ enum WorkerEvent {
         cards: Vec<PendingCardTexture>,
         query: Option<String>,
         total_matched: usize,
+    },
+    SaveNoteResult {
+        result: Result<String, String>,
     },
 }
 
@@ -291,6 +318,39 @@ impl OmnicronState {
         ))
     }
 
+    pub fn focused_context(&self) -> Option<HologramFocusContext> {
+        let idx = self.focused_index?;
+        let card = self.cards.iter().find(|c| c.index == idx)?;
+        let text_body = if !card.full_text.trim().is_empty() {
+            card.full_text.clone()
+        } else {
+            card.summary.clone()
+        };
+        Some(HologramFocusContext {
+            index: card.index,
+            title: card.title.clone(),
+            kind: card.kind,
+            source_label: card.source_label.clone(),
+            text_body,
+            inline_media: card.inline_media.clone(),
+        })
+    }
+
+    pub fn request_save_note(&self, title: String, content: String, tags: Vec<String>) -> bool {
+        self.cmd_tx
+            .lock()
+            .ok()
+            .map(|tx| {
+                tx.send(WorkerCommand::SaveNote {
+                    title,
+                    content,
+                    tags,
+                })
+                .is_ok()
+            })
+            .unwrap_or(false)
+    }
+
     pub fn unfocus_card(&mut self) {
         self.focused_index = None;
     }
@@ -369,6 +429,19 @@ fn poll_omnicron_worker(
                     },
                 );
             }
+            WorkerEvent::SaveNoteResult { result } => match result {
+                Ok(msg) => {
+                    omnicron.last_notice = Some(msg.clone());
+                    watson.push_log("VAULT:SAVE", msg, LogTone::Tool);
+                    if let Ok(tx) = omnicron.cmd_tx.lock() {
+                        let _ = tx.send(WorkerCommand::Probe);
+                    }
+                }
+                Err(err) => {
+                    omnicron.last_notice = Some(err.clone());
+                    watson.push_log("VAULT:ERR", err, LogTone::Error);
+                }
+            },
         }
     }
 
@@ -454,6 +527,7 @@ pub fn parse_omnicron_items_json(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&dto.notes);
         let summary = clean_markdown_preview(summary_raw, 420);
+        let full_text = truncate_context_text(summary_raw, 3_500);
 
         let (source, source_label, cached_preview_path) = if let Some(base) = http_base_url {
             (
@@ -503,6 +577,7 @@ pub fn parse_omnicron_items_json(
             domain: dto.domain,
             tags: dto.tags,
             summary,
+            full_text,
             size_label: dto.size_label,
             created_at: dto.created_at,
             pinned: dto.pinned,
@@ -614,11 +689,15 @@ fn scan_dir_recursive(
         let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let size_label = format_size_label(file_bytes);
 
-        let summary = if kind == VaultItemKind::Note {
+        let (summary, full_text) = if kind == VaultItemKind::Note {
             let text = fs::read_to_string(&path).unwrap_or_default();
-            clean_markdown_preview(&text, 420)
+            (
+                clean_markdown_preview(&text, 420),
+                truncate_context_text(&text, 3_500),
+            )
         } else {
-            format!("Local image ({name}, {size_label})")
+            let desc = format!("Local image ({name}, {size_label})");
+            (desc.clone(), desc)
         };
 
         out.push(VaultItem {
@@ -628,6 +707,7 @@ fn scan_dir_recursive(
             domain: rel_domain,
             tags: vec![ext],
             summary,
+            full_text,
             size_label,
             created_at: String::new(),
             pinned: false,
@@ -770,6 +850,163 @@ fn clean_markdown_preview(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn truncate_context_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > max_chars {
+        let mut s: String = trimmed.chars().take(max_chars).collect();
+        s.push_str("...");
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        Some("image/jpeg")
+    } else {
+        None
+    }
+}
+
+fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(rgba).ok()?;
+    }
+    Some(out)
+}
+
+fn sanitize_note_slug(title: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in title.trim().chars() {
+        if ch.is_alphanumeric() {
+            slug.push(ch);
+            last_dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !last_dash && !slug.is_empty() {
+            slug.push('_');
+            last_dash = true;
+        }
+        if slug.chars().count() >= 48 {
+            break;
+        }
+    }
+    let cleaned = slug.trim_matches('_').to_string();
+    if cleaned.is_empty() {
+        "sherlock_note".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn save_note_to_local_vault(
+    dir: &Path,
+    title: &str,
+    content: &str,
+    tags: &[String],
+) -> Result<PathBuf, String> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return Err("ชื่อโน้ตต้องไม่ว่างครับ".to_string());
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("ไม่สามารถสร้างโฟลเดอร์คลัง {}: {e}", dir.display()))?;
+
+    let base_slug = sanitize_note_slug(clean_title);
+    let mut target = dir.join(format!("{base_slug}.md"));
+    let mut suffix = 2u32;
+    while target.exists() && suffix < 1000 {
+        target = dir.join(format!("{base_slug}_{suffix}.md"));
+        suffix += 1;
+    }
+
+    let clean_tags: Vec<String> = tags
+        .iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut md = format!("# {clean_title}\n\n");
+    if !clean_tags.is_empty() {
+        md.push_str(&format!("Tags: {}\n\n", clean_tags.join(", ")));
+    }
+    md.push_str(content.trim());
+    md.push('\n');
+
+    fs::write(&target, md)
+        .map_err(|e| format!("ไม่สามารถเขียนไฟล์ {}: {e}", target.display()))?;
+    Ok(target)
+}
+
+fn writable_local_vault_dir() -> Result<PathBuf, String> {
+    if let Some(existing) = resolve_local_vault_dir() {
+        return Ok(existing);
+    }
+    if let Some(configured) = read_env_or_dotenv("SHERLOCK_VAULT_DIR") {
+        return Ok(expand_tilde(&configured));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return Ok(PathBuf::from(home).join(".local/share/sherlock/vault"));
+    }
+    Err("ไม่พบโฟลเดอร์ Local Vault สำหรับบันทึกโน้ตครับ".to_string())
+}
+
+fn handle_save_note(
+    client: &reqwest::blocking::Client,
+    title: String,
+    content: String,
+    tags: Vec<String>,
+    event_tx: &Sender<WorkerEvent>,
+) -> bool {
+    let clean_title = title.trim().to_string();
+    let clean_content = content.trim().to_string();
+    let clean_tags: Vec<String> = tags
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let notes_url = format!("{OMNICRON_URL}/api/notes");
+    let body = serde_json::json!({
+        "title": clean_title,
+        "domain": "sherlock",
+        "tags": clean_tags,
+        "content": clean_content,
+    });
+
+    let result = match client.post(&notes_url).json(&body).send() {
+        Ok(resp) if resp.status().is_success() => Ok(format!(
+            "บันทึกโน้ต '{}' ลง 01 OMNICRON (:3005) เรียบร้อยครับ",
+            clean_title
+        )),
+        _ => match writable_local_vault_dir()
+            .and_then(|dir| save_note_to_local_vault(&dir, &clean_title, &clean_content, &clean_tags))
+        {
+            Ok(path) => {
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("note.md");
+                Ok(format!(
+                    "บันทึกโน้ต '{}' ลง Local Vault ({file_name}) เรียบร้อยครับ",
+                    clean_title
+                ))
+            }
+            Err(err) => Err(err),
+        },
+    };
+
+    event_tx
+        .send(WorkerEvent::SaveNoteResult { result })
+        .is_ok()
+}
+
 fn probe_and_collect(client: &reqwest::blocking::Client) -> (OmnicronLinkStatus, Vec<VaultItem>) {
     let started = Instant::now();
     let items_url = format!("{OMNICRON_URL}/api/items");
@@ -843,11 +1080,27 @@ fn omnicron_worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<Worker
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::Probe => {
-                // Skip duplicate queued probes while preserving any pending Summon request.
+                // Skip duplicate queued probes while preserving any pending Summon or SaveNote requests.
                 let mut next_summon: Option<(Option<String>, usize)> = None;
+                let mut pending_saves: Vec<(String, String, Vec<String>)> = Vec::new();
                 while let Ok(extra) = cmd_rx.try_recv() {
-                    if let WorkerCommand::Summon { query, limit } = extra {
-                        next_summon = Some((query, limit));
+                    match extra {
+                        WorkerCommand::Probe => {}
+                        WorkerCommand::Summon { query, limit } => {
+                            next_summon = Some((query, limit));
+                        }
+                        WorkerCommand::SaveNote {
+                            title,
+                            content,
+                            tags,
+                        } => {
+                            pending_saves.push((title, content, tags));
+                        }
+                    }
+                }
+                for (title, content, tags) in pending_saves {
+                    if !handle_save_note(&client, title, content, tags, &event_tx) {
+                        return;
                     }
                 }
                 if let Some((query, limit)) = next_summon {
@@ -863,6 +1116,15 @@ fn omnicron_worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<Worker
             }
             WorkerCommand::Summon { query, limit } => {
                 if !handle_summon(&client, &fonts, query, limit, &event_tx) {
+                    break;
+                }
+            }
+            WorkerCommand::SaveNote {
+                title,
+                content,
+                tags,
+            } => {
+                if !handle_save_note(&client, title, content, tags, &event_tx) {
                     break;
                 }
             }
@@ -883,7 +1145,8 @@ fn handle_summon(
     let mut rendered = Vec::with_capacity(selected.len());
     for (i, item) in selected.into_iter().enumerate() {
         let index = i + 1;
-        let (width, height, rgba) = build_card_texture(client, fonts, &item, index);
+        let (width, height, rgba, inline_media) =
+            build_card_texture_with_media(client, fonts, &item, index);
         rendered.push(PendingCardTexture {
             card: ActiveHologramCard {
                 index,
@@ -892,6 +1155,8 @@ fn handle_summon(
                 kind: item.kind,
                 source_label: item.source_label,
                 summary: item.summary,
+                full_text: item.full_text,
+                inline_media,
             },
             width,
             height,
@@ -909,14 +1174,27 @@ fn handle_summon(
         .is_ok()
 }
 
-fn fetch_item_image_rgba(
+const MAX_INLINE_MEDIA_BYTES: usize = 2_500_000;
+
+fn fetch_item_image_with_raw(
     client: &reqwest::blocking::Client,
     item: &VaultItem,
-) -> Option<(u32, u32, Vec<u8>)> {
+) -> Option<(u32, u32, Vec<u8>, Option<HologramInlineMedia>)> {
+    let pack = |bytes: Vec<u8>| -> Option<(u32, u32, Vec<u8>, Option<HologramInlineMedia>)> {
+        let (w, h, rgba) = decode_image_bytes(&bytes)?;
+        let inline = detect_image_mime(&bytes)
+            .filter(|_| bytes.len() <= MAX_INLINE_MEDIA_BYTES)
+            .map(|mime| HologramInlineMedia {
+                mime_type: mime.to_string(),
+                bytes,
+            });
+        Some((w, h, rgba, inline))
+    };
+
     if let Some(cache_path) = &item.cached_preview_path {
         if let Ok(bytes) = fs::read(cache_path) {
-            if let Some(decoded) = decode_image_bytes(&bytes) {
-                return Some(decoded);
+            if let Some(result) = pack(bytes) {
+                return Some(result);
             }
         }
     }
@@ -943,12 +1221,12 @@ fn fetch_item_image_rgba(
                 }
                 VaultItemKind::Note => return None,
             };
-            let bytes = client.get(&url).send().ok()?.bytes().ok()?;
-            decode_image_bytes(&bytes)
+            let bytes = client.get(&url).send().ok()?.bytes().ok()?.to_vec();
+            pack(bytes)
         }
         VaultSource::LocalFile { path } if item.kind == VaultItemKind::Image => {
             let bytes = fs::read(path).ok()?;
-            decode_image_bytes(&bytes)
+            pack(bytes)
         }
         _ => None,
     }
@@ -1323,16 +1601,24 @@ impl Canvas {
     }
 }
 
-fn build_card_texture(
+fn build_card_texture_with_media(
     client: &reqwest::blocking::Client,
     fonts: &CardFonts,
     item: &VaultItem,
     index: usize,
-) -> (u32, u32, Vec<u8>) {
-    if let Some((img_w, img_h, img_rgba)) = fetch_item_image_rgba(client, item) {
-        return compose_image_card(fonts, item, index, img_w, img_h, &img_rgba);
+) -> (u32, u32, Vec<u8>, Option<HologramInlineMedia>) {
+    if let Some((img_w, img_h, img_rgba, raw_inline)) = fetch_item_image_with_raw(client, item) {
+        let (w, h, card_rgba) = compose_image_card(fonts, item, index, img_w, img_h, &img_rgba);
+        let inline_media = raw_inline.or_else(|| {
+            encode_rgba_to_png(w, h, &card_rgba).map(|bytes| HologramInlineMedia {
+                mime_type: "image/png".to_string(),
+                bytes,
+            })
+        });
+        return (w, h, card_rgba, inline_media);
     }
-    render_note_card_rgba(fonts, item, index)
+    let (w, h, rgba) = render_note_card_rgba(fonts, item, index);
+    (w, h, rgba, None)
 }
 
 fn compose_image_card(
@@ -1542,7 +1828,7 @@ mod tests {
         assert!(batch.len() <= MAX_HOLOGRAM_CARDS);
         let client = reqwest::blocking::Client::new();
         let fonts = CardFonts::load_system();
-        let (w, h, rgba) = build_card_texture(&client, &fonts, &batch[0], 1);
+        let (w, h, rgba, _media) = build_card_texture_with_media(&client, &fonts, &batch[0], 1);
         assert_eq!(w, 512);
         assert!(h == 384 || h == 340);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
@@ -1577,13 +1863,19 @@ mod tests {
                 title: format!("Doc {i}"),
                 kind: VaultItemKind::Note,
                 source_label: "LOCAL".to_string(),
-                summary: String::new(),
+                summary: format!("Summary {i}"),
+                full_text: format!("Full text for document {i}"),
+                inline_media: None,
             })
             .collect();
 
         // Forward cycling: None -> 1 -> 2 -> 3 -> 1.
         assert!(state.focus_next_card().is_some());
         assert_eq!(state.focused_index, Some(1));
+        assert_eq!(
+            state.focused_context().expect("ctx #1").text_body,
+            "Full text for document 1"
+        );
         assert!(state.focus_next_card().is_some());
         assert_eq!(state.focused_index, Some(2));
         assert!(state.focus_next_card().is_some());
@@ -1600,7 +1892,46 @@ mod tests {
         // From unfocused state, focus_prev_card starts at the last card (#3).
         state.unfocus_card();
         assert_eq!(state.focused_index, None);
+        assert!(state.focused_context().is_none());
         assert!(state.focus_prev_card().is_some());
         assert_eq!(state.focused_index, Some(3));
+    }
+
+    #[test]
+    fn saves_vault_note_to_local_markdown_fallback_with_safe_filename() {
+        let dir = temp_vault_dir("save_note_fallback");
+        let tags = vec!["sherlock".to_string(), "meeting".to_string()];
+
+        // Path traversal characters in title must be stripped so writes stay strictly inside dir.
+        let path1 = save_note_to_local_vault(
+            &dir,
+            "../../สรุปประชุม ASTROLABE / v4",
+            "ทดสอบบันทึกโน้ตจากเสียงผ่าน WATSON",
+            &tags,
+        )
+        .expect("save first markdown note");
+        assert_eq!(path1.parent(), Some(dir.as_path()));
+        assert_eq!(path1.extension().and_then(|e| e.to_str()), Some("md"));
+        let raw = fs::read_to_string(&path1).expect("read saved note");
+        assert!(raw.contains("# ../../สรุปประชุม ASTROLABE / v4"));
+        assert!(raw.contains("Tags: sherlock, meeting"));
+        assert!(raw.contains("ทดสอบบันทึกโน้ตจากเสียงผ่าน WATSON"));
+
+        // Saving a second note with the same title must create a distinct _2.md file without overwriting.
+        let path2 = save_note_to_local_vault(
+            &dir,
+            "../../สรุปประชุม ASTROLABE / v4",
+            "ฉบับที่สอง",
+            &[],
+        )
+        .expect("save collision-safe note");
+        assert_ne!(path1, path2);
+
+        // Local Vault scanner immediately indexes both saved markdown notes.
+        let scanned = scan_local_vault_dir(&dir);
+        assert_eq!(scanned.len(), 2);
+        assert!(scanned.iter().all(|it| it.kind == VaultItemKind::Note));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

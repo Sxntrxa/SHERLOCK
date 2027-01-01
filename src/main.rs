@@ -5,6 +5,7 @@ mod memory;
 mod omnicron;
 mod onnx_vision;
 mod optics;
+mod telemetry;
 mod vision;
 mod watson;
 
@@ -14,6 +15,7 @@ use crate::hud::HudPlugin;
 use crate::memory::MemoryPlugin;
 use crate::omnicron::OmnicronPlugin;
 use crate::optics::OpticsPlugin;
+use crate::telemetry::TelemetryPlugin;
 use crate::vision::VisionPlugin;
 use crate::watson::WatsonPlugin;
 use bevy::prelude::*;
@@ -38,6 +40,7 @@ fn main() {
             AudioPlugin,
             MemoryPlugin,
             OmnicronPlugin,
+            TelemetryPlugin,
             WatsonPlugin,
             VisionPlugin,
             HudPlugin,

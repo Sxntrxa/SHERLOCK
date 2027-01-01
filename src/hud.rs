@@ -6,6 +6,7 @@ use crate::onnx_vision::{
     HAND_CONNECTIONS, PRECISION_TRIGGER_THRESHOLD, STABILITY_TRIGGER_THRESHOLD,
 };
 use crate::optics::{HoloState, OpticsMode, ZOOM_MAX, ZOOM_MIN};
+use crate::telemetry::{SystemTelemetry, TelemetrySeverity};
 use crate::vision::{ActiveGesture, GestureCommand, VisionState, VisionStatus};
 use crate::watson::{LogTone, WatsonPromptMessage, WatsonState, WatsonStatus};
 use bevy::prelude::*;
@@ -28,6 +29,7 @@ const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0xf4, 0xf1, 0xea);
 const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(0xb0, 0xb5, 0xc0);
 const ACCENT_GOLD: egui::Color32 = egui::Color32::from_rgb(0xc5, 0xa0, 0x59);
 const ACCENT_EMERALD: egui::Color32 = egui::Color32::from_rgb(0x10, 0xb9, 0x81);
+const ACCENT_CRIMSON: egui::Color32 = egui::Color32::from_rgb(0x9e, 0x1b, 0x32);
 const ACCENT_CYAN: egui::Color32 = egui::Color32::from_rgb(0x7c, 0xc7, 0xe8);
 const STATUS_OK: egui::Color32 = egui::Color32::from_rgb(0x6e, 0xe7, 0xb7);
 const STATUS_WARN: egui::Color32 = egui::Color32::from_rgb(0xf0, 0xc6, 0x74);
@@ -915,6 +917,7 @@ fn render_hud_system(
     mut watson: ResMut<WatsonState>,
     mut memory: ResMut<MemoryState>,
     mut audio: ResMut<AudioState>,
+    telemetry: Res<SystemTelemetry>,
     mut form: ResMut<HudFormState>,
     mut prompt_writer: MessageWriter<WatsonPromptMessage>,
 ) -> Result {
@@ -1145,6 +1148,42 @@ fn render_hud_system(
                     }
                 };
                 status_row(ui, "Input Tracking", &vision_text, vision_color, None);
+
+                ui.add_space(4.0);
+                let (telem_border, telem_text_color, telem_badge) = match telemetry.severity() {
+                    TelemetrySeverity::Normal => (ACCENT_EMERALD, STATUS_OK, "NOMINAL"),
+                    TelemetrySeverity::HighLoad => (ACCENT_GOLD, ACCENT_GOLD, "LOAD"),
+                    TelemetrySeverity::CriticalHeat => (ACCENT_CRIMSON, STATUS_ERR, "HOT"),
+                };
+                egui::Frame::NONE
+                    .fill(GROUND)
+                    .stroke(egui::Stroke::new(1.0, telem_border))
+                    .corner_radius(egui::CornerRadius::same(2))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(314.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(telemetry.compact_hud_label())
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(telem_text_color),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(telem_badge)
+                                            .monospace()
+                                            .strong()
+                                            .size(10.0)
+                                            .color(telem_text_color),
+                                    );
+                                },
+                            );
+                        });
+                    });
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -1828,6 +1867,75 @@ fn render_hud_system(
                         );
                     });
                 });
+
+                if let Some(ctx_card) = omnicron.focused_context() {
+                    ui.add_space(4.0);
+                    let mut short_title: String = ctx_card.title.chars().take(34).collect();
+                    if ctx_card.title.chars().count() > 34 {
+                        short_title.push_str("...");
+                    }
+                    let mode_tag = if ctx_card.inline_media.is_some() {
+                        format!("{} + IMG", ctx_card.kind.tag())
+                    } else {
+                        ctx_card.kind.tag().to_string()
+                    };
+                    egui::Frame::NONE
+                        .fill(GROUND)
+                        .stroke(egui::Stroke::new(1.0, ACCENT_EMERALD))
+                        .corner_radius(egui::CornerRadius::same(2))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(402.0);
+                            ui.horizontal(|ui| {
+                                let label = ui
+                                    .label(
+                                        egui::RichText::new(format!(
+                                            "CTX: #{} {}",
+                                            ctx_card.index, short_title
+                                        ))
+                                        .monospace()
+                                        .strong()
+                                        .size(10.5)
+                                        .color(ACCENT_EMERALD),
+                                    )
+                                    .on_hover_text(format!(
+                                        "WATSON กำลังอ้างอิงโฮโลแกรม #{} '{}' ({}) โดยอัตโนมัติ",
+                                        ctx_card.index, ctx_card.title, mode_tag
+                                    ));
+                                let _ = label;
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let clear_ctx = egui::Button::new(
+                                            egui::RichText::new("x")
+                                                .monospace()
+                                                .strong()
+                                                .size(10.5)
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .fill(SURFACE)
+                                        .stroke(egui::Stroke::new(1.0, BORDER))
+                                        .corner_radius(egui::CornerRadius::same(2))
+                                        .min_size(egui::vec2(18.0, 18.0));
+                                        if ui
+                                            .add(clear_ctx)
+                                            .on_hover_text("ยกเลิกการโฟกัสแผ่นโฮโลแกรม")
+                                            .clicked()
+                                        {
+                                            omnicron.unfocus_card();
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(mode_tag)
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                }
 
                 if form.memory_drawer_open {
                     ui.add_space(4.0);

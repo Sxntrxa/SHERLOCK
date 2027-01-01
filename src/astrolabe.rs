@@ -1,6 +1,7 @@
 use crate::audio::AudioState;
 use crate::omnicron::{OmnicronState, VaultItemKind};
 use crate::optics::HoloState;
+use crate::telemetry::{SystemTelemetry, TelemetrySeverity};
 use crate::watson::{WatsonState, WatsonStatus};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
@@ -13,6 +14,7 @@ use std::f32::consts::TAU;
 const IVORY: Color = Color::srgb(0.9569, 0.9451, 0.9176); // #F4F1EA
 const BRASS: Color = Color::srgb(0.7725, 0.6275, 0.3490); // #C5A059
 const EMERALD: Color = Color::srgb(0.0627, 0.7255, 0.5059); // #10B981
+const CRIMSON: Color = Color::srgb(0.6196, 0.1059, 0.1961); // #9E1B32
 const CYAN: Color = Color::srgb(0.4863, 0.7804, 0.9098); // #7CC7E8
 const INDIGO: Color = Color::srgb(0.2941, 0.4549, 0.8392); // #4B74D6
 const BRIGHT_CYAN: Color = Color::srgb(0.5569, 0.8863, 1.0); // #8EE2FF
@@ -1092,11 +1094,13 @@ fn sync_hologram_cards(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn animate_astrolabe(
     time: Res<Time>,
     holo: Res<HoloState>,
     watson: Res<WatsonState>,
     audio: Res<AudioState>,
+    telemetry: Res<SystemTelemetry>,
     core_mats: Res<CoreMaterials>,
     mut clock: ResMut<AstrolabeClock>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -1165,39 +1169,63 @@ fn animate_astrolabe(
 
     let t = clock.elapsed;
     let voice_rms = audio.rms_level.clamp(0.0, 1.0);
+    let load = telemetry.load_factor();
+    let severity = telemetry.severity();
     let core_status = if audio.is_recording || audio.vad_speech_detected {
         WatsonStatus::Listening
     } else {
         watson.status
     };
+
     let (pulse, base_spin, outer_col, inner_col, halo_a_col, halo_b_col) = match core_status {
-        WatsonStatus::Idle => (
-            if holo.motion_paused {
+        WatsonStatus::Idle => {
+            let pulse_freq = 2.2 + load * 3.6;
+            let pulse_amp = match severity {
+                TelemetrySeverity::Normal => 0.045 + load * 0.025,
+                TelemetrySeverity::HighLoad => 0.065 + load * 0.03,
+                TelemetrySeverity::CriticalHeat => 0.095,
+            };
+            let idle_pulse = if holo.motion_paused {
                 1.0
             } else {
-                1.0 + (t * 2.2).sin() * 0.045
-            },
-            0.28,
-            CYAN,
-            BRASS,
-            IVORY,
-            CYAN,
-        ),
-        WatsonStatus::Listening => (
-            if holo.motion_paused {
-                1.08
+                1.0 + (t * pulse_freq).sin() * pulse_amp
+            };
+            let spin = 0.28 + load * 0.65;
+            match severity {
+                TelemetrySeverity::Normal => (idle_pulse, spin, EMERALD, BRASS, IVORY, EMERALD),
+                TelemetrySeverity::HighLoad => (idle_pulse, spin, BRASS, IVORY, BRASS, CYAN),
+                TelemetrySeverity::CriticalHeat => {
+                    (idle_pulse, spin + 0.35, CRIMSON, BRASS, CRIMSON, IVORY)
+                }
+            }
+        }
+        WatsonStatus::Listening => {
+            let thermal_halo = if severity == TelemetrySeverity::CriticalHeat {
+                CRIMSON
             } else {
-                1.06 + (t * 8.4).sin() * 0.08 + voice_rms * 0.38
-            },
-            0.85 + voice_rms * 2.4,
-            BRIGHT_CYAN,
-            IVORY,
-            CYAN,
-            BRIGHT_CYAN,
-        ),
+                BRIGHT_CYAN
+            };
+            (
+                if holo.motion_paused {
+                    1.08
+                } else {
+                    1.06 + (t * 8.4).sin() * 0.08 + voice_rms * 0.38
+                },
+                0.85 + voice_rms * 2.4,
+                BRIGHT_CYAN,
+                IVORY,
+                CYAN,
+                thermal_halo,
+            )
+        }
         WatsonStatus::Speaking => {
             let cadence =
                 (t * 11.5).sin() * 0.55 + (t * 19.3).sin() * 0.28 + (t * 5.2).sin() * 0.17;
+            let thermal_halo = match severity {
+                TelemetrySeverity::Normal => EMERALD,
+                TelemetrySeverity::HighLoad => BRASS,
+                TelemetrySeverity::CriticalHeat => CRIMSON,
+            };
             (
                 if holo.motion_paused {
                     1.10
@@ -1208,7 +1236,7 @@ fn animate_astrolabe(
                 BRASS,
                 IVORY,
                 BRASS,
-                EMERALD,
+                thermal_halo,
             )
         }
     };
