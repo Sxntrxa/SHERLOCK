@@ -5625,12 +5625,14 @@ dependencies = [
 name = "sherlock"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "base64",
  "bevy",
  "bevy_egui",
  "cpal",
  "linux-video",
  "ort",
+ "png",
  "reqwest",
  "serde",
  "serde_json",

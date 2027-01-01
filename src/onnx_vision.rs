@@ -3,6 +3,7 @@ use ort::environment::Environment;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::TensorRef;
+use std::collections::VecDeque;
 use std::path::Path;
 
 pub const HAND_CONNECTIONS: [(usize, usize); 21] = [
@@ -640,6 +641,7 @@ fn nms_palms(mut dets: Vec<PalmDetection>, iou_threshold: f32, max_keep: usize) 
     kept
 }
 
+#[cfg(test)]
 pub fn is_open_palm_21(landmarks: &[[f32; 2]; 21]) -> bool {
     let wrist = Vec2::from_array(landmarks[0]);
     let pairs = [(8usize, 6usize), (12, 10), (16, 14), (20, 18)];
@@ -650,6 +652,286 @@ pub fn is_open_palm_21(landmarks: &[[f32; 2]; 21]) -> bool {
     let thumb_spread =
         Vec2::from_array(landmarks[4]).distance(Vec2::from_array(landmarks[5])) > 0.075;
     all_fingers_open && thumb_spread
+}
+
+pub fn palm_scale_21(landmarks: &[[f32; 2]; 21], aspect_ratio: f32) -> f32 {
+    let aspect = aspect_ratio.clamp(0.5, 3.0);
+    let pt = |idx: usize| Vec2::new(landmarks[idx][0] * aspect, landmarks[idx][1]);
+    let wrist = pt(0);
+    let d_index = wrist.distance(pt(5));
+    let d_middle = wrist.distance(pt(9));
+    let d_pinky = wrist.distance(pt(17));
+    let palm_width = pt(5).distance(pt(17));
+    (d_index + d_middle + d_pinky + palm_width) * 0.25
+}
+
+fn check_fist_curled(
+    landmarks: &[[f32; 2]; 21],
+    aspect_ratio: f32,
+    tip_to_pip_ratio: f32,
+    tip_to_palm_ratio: f32,
+) -> bool {
+    let aspect = aspect_ratio.clamp(0.5, 3.0);
+    let pt = |idx: usize| Vec2::new(landmarks[idx][0] * aspect, landmarks[idx][1]);
+    let wrist = pt(0);
+    let mid_mcp = pt(9);
+    let palm_ref = wrist.distance(mid_mcp);
+    if palm_ref < 1e-3 || !palm_ref.is_finite() {
+        return false;
+    }
+
+    let palm_center = (wrist + mid_mcp) * 0.5;
+    let fingers = [(8usize, 6usize), (12, 10), (16, 14), (20, 18)];
+    fingers.iter().all(|&(tip, pip)| {
+        let tip_p = pt(tip);
+        let pip_p = pt(pip);
+        let curled_past_pip = tip_p.distance(wrist) <= pip_p.distance(wrist) * tip_to_pip_ratio;
+        let tucked_to_palm = tip_p.distance(palm_center) <= palm_ref * tip_to_palm_ratio;
+        curled_past_pip && tucked_to_palm
+    })
+}
+
+pub fn is_fist_21(landmarks: &[[f32; 2]; 21], aspect_ratio: f32) -> bool {
+    check_fist_curled(landmarks, aspect_ratio, 1.08, 1.20)
+}
+
+pub fn is_fist_hold_21(landmarks: &[[f32; 2]; 21], aspect_ratio: f32) -> bool {
+    check_fist_curled(landmarks, aspect_ratio, 1.18, 1.38)
+}
+
+/// Checks whether the hand is held upright (index and middle tips clearly above the wrist,
+/// middle tip above middle MCP, and not curled into a fist). Supports both palm-facing and
+/// sideways knife-hand ("slap") orientations up to ~61 degrees of tilt.
+pub fn is_upright_hand_21(landmarks: &[[f32; 2]; 21], aspect_ratio: f32) -> bool {
+    let aspect = aspect_ratio.clamp(0.5, 3.0);
+    let palm_ref = palm_scale_21(landmarks, aspect);
+    if palm_ref < 0.01 || !palm_ref.is_finite() {
+        return false;
+    }
+    if is_fist_21(landmarks, aspect) {
+        return false;
+    }
+
+    let wrist = landmarks[0];
+    let mid_mcp = landmarks[9];
+    let index_tip = landmarks[8];
+    let middle_tip = landmarks[12];
+
+    let min_rise = (palm_ref * 0.45).max(0.04);
+    let index_above = index_tip[1] + min_rise < wrist[1];
+    let middle_above = middle_tip[1] + min_rise < wrist[1];
+    let extended_above_knuckle = middle_tip[1] + 0.015 < mid_mcp[1];
+
+    let rise = wrist[1] - middle_tip[1];
+    let horiz_span = ((middle_tip[0] - wrist[0]) * aspect).abs();
+    let upright_axis = rise > horiz_span * 0.55;
+
+    index_above && middle_above && extended_above_knuckle && upright_axis
+}
+
+pub const FINGER_NAMES: [&str; 5] = ["Thumb", "Index", "Middle", "Ring", "Pinky"];
+pub const PRECISION_TRIGGER_THRESHOLD: f32 = 85.0;
+pub const STABILITY_TRIGGER_THRESHOLD: f32 = 65.0;
+pub const STABILITY_WINDOW_FRAMES: usize = 5;
+
+const FINGER_TIP_INDICES: [usize; 5] = [4, 8, 12, 16, 20];
+
+pub fn joint_angle_deg(a: Vec2, b: Vec2, c: Vec2) -> f32 {
+    let ba = a - b;
+    let bc = c - b;
+    let denom = ba.length() * bc.length();
+    if denom < 1e-6 || !denom.is_finite() {
+        return 180.0;
+    }
+    let cos_theta = (ba.dot(bc) / denom).clamp(-1.0, 1.0);
+    cos_theta.acos().to_degrees()
+}
+
+pub fn compute_finger_joint_angles(landmarks: &[[f32; 2]; 21], aspect_ratio: f32) -> [f32; 5] {
+    let aspect = aspect_ratio.clamp(0.5, 3.0);
+    let pt = |idx: usize| Vec2::new(landmarks[idx][0] * aspect, landmarks[idx][1]);
+
+    // Average proximal + distal hinge angles per finger: 180 deg = straight, lower = flexed.
+    let thumb =
+        0.5 * joint_angle_deg(pt(1), pt(2), pt(3)) + 0.5 * joint_angle_deg(pt(2), pt(3), pt(4));
+    let index =
+        0.5 * joint_angle_deg(pt(0), pt(5), pt(6)) + 0.5 * joint_angle_deg(pt(5), pt(6), pt(7));
+    let middle =
+        0.5 * joint_angle_deg(pt(0), pt(9), pt(10)) + 0.5 * joint_angle_deg(pt(9), pt(10), pt(11));
+    let ring =
+        0.5 * joint_angle_deg(pt(0), pt(13), pt(14)) + 0.5 * joint_angle_deg(pt(13), pt(14), pt(15));
+    let pinky =
+        0.5 * joint_angle_deg(pt(0), pt(17), pt(18)) + 0.5 * joint_angle_deg(pt(17), pt(18), pt(19));
+
+    [thumb, index, middle, ring, pinky]
+}
+
+pub fn compute_finger_joint_angles_from_vec42(vec42: &[f32; 42]) -> [f32; 5] {
+    let mut lm = [[0.0f32; 2]; 21];
+    for i in 0..21 {
+        lm[i] = [vec42[i * 2], vec42[i * 2 + 1]];
+    }
+    compute_finger_joint_angles(&lm, 1.0)
+}
+
+pub fn average_finger_angles(samples: &[[f32; 5]]) -> Option<[f32; 5]> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut acc = [0.0f32; 5];
+    for s in samples {
+        for i in 0..5 {
+            acc[i] += s[i];
+        }
+    }
+    let inv = 1.0 / samples.len() as f32;
+    for v in &mut acc {
+        *v *= inv;
+    }
+    Some(acc)
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GesturePrecisionMetrics {
+    pub cosine: f32,
+    pub precision_pct: f32,
+    pub finger_deltas_deg: [f32; 5],
+    pub worst_finger_idx: usize,
+    pub deviation_hint: Option<String>,
+}
+
+fn cosine_sim_42(a: &[f32; 42], b: &[f32; 42]) -> f32 {
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for i in 0..42 {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom < 1e-6 || !denom.is_finite() {
+        return 0.0;
+    }
+    (dot / denom).clamp(-1.0, 1.0)
+}
+
+pub fn evaluate_gesture_precision(
+    live_vec: &[f32; 42],
+    target_vec: &[f32; 42],
+    live_angles: &[f32; 5],
+    target_angles: &[f32; 5],
+) -> GesturePrecisionMetrics {
+    let cosine = cosine_sim_42(live_vec, target_vec);
+
+    let mut deltas = [0.0f32; 5];
+    let mut abs_sum = 0.0f32;
+    let mut max_abs = -1.0f32;
+    let mut worst_idx = 0usize;
+
+    for i in 0..5 {
+        let d = live_angles[i] - target_angles[i];
+        deltas[i] = d;
+        let ad = d.abs();
+        abs_sum += ad;
+        if ad > max_abs {
+            max_abs = ad;
+            worst_idx = i;
+        }
+    }
+
+    let mean_abs = abs_sum / 5.0;
+    let cos_score = ((cosine - 0.65) / 0.35).clamp(0.0, 1.0);
+    let angle_score = (1.0 - mean_abs / 55.0).clamp(0.0, 1.0);
+    let peak_score = (1.0 - max_abs / 90.0).clamp(0.0, 1.0);
+
+    let precision_pct =
+        ((0.45 * cos_score + 0.40 * angle_score + 0.15 * peak_score).clamp(0.0, 1.0)) * 100.0;
+
+    let deviation_hint = if precision_pct >= PRECISION_TRIGGER_THRESHOLD && max_abs < 10.0 {
+        Some("LOCKED".to_string())
+    } else if max_abs >= 8.0 {
+        let rounded = deltas[worst_idx].round() as i32;
+        if rounded == 0 {
+            Some(format!("{} off", FINGER_NAMES[worst_idx]))
+        } else {
+            Some(format!("{} {:+}°", FINGER_NAMES[worst_idx], rounded))
+        }
+    } else {
+        let mut tip_worst_idx = worst_idx;
+        let mut tip_worst_dist = -1.0f32;
+        for (fi, &lm_idx) in FINGER_TIP_INDICES.iter().enumerate() {
+            let dx = live_vec[lm_idx * 2] - target_vec[lm_idx * 2];
+            let dy = live_vec[lm_idx * 2 + 1] - target_vec[lm_idx * 2 + 1];
+            let d = (dx * dx + dy * dy).sqrt();
+            if d > tip_worst_dist {
+                tip_worst_dist = d;
+                tip_worst_idx = fi;
+            }
+        }
+        Some(format!("{} off", FINGER_NAMES[tip_worst_idx]))
+    };
+
+    GesturePrecisionMetrics {
+        cosine,
+        precision_pct,
+        finger_deltas_deg: deltas,
+        worst_finger_idx: worst_idx,
+        deviation_hint,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HandStabilityTracker {
+    window: VecDeque<([f32; 42], Vec2)>,
+}
+
+impl HandStabilityTracker {
+    pub fn reset(&mut self) {
+        self.window.clear();
+    }
+
+    pub fn push_and_score(&mut self, norm_vec: [f32; 42], wrist_pos: Vec2) -> f32 {
+        self.window.push_back((norm_vec, wrist_pos));
+        while self.window.len() > STABILITY_WINDOW_FRAMES {
+            self.window.pop_front();
+        }
+        let n = self.window.len();
+        if n < 2 {
+            // Require at least two consecutive frames before reporting high stability.
+            return 55.0;
+        }
+
+        let inv = 1.0 / n as f32;
+        let mut mean_vec = [0.0f32; 42];
+        let mut mean_wrist = Vec2::ZERO;
+        for (v, w) in &self.window {
+            for i in 0..42 {
+                mean_vec[i] += v[i];
+            }
+            mean_wrist += *w;
+        }
+        for v in &mut mean_vec {
+            *v *= inv;
+        }
+        mean_wrist *= inv;
+
+        let mut pose_var_sum = 0.0f32;
+        let mut wrist_var_sum = 0.0f32;
+        for (v, w) in &self.window {
+            for i in 0..42 {
+                let d = v[i] - mean_vec[i];
+                pose_var_sum += d * d;
+            }
+            wrist_var_sum += (*w - mean_wrist).length_squared();
+        }
+
+        let pose_rms = (pose_var_sum / (n as f32 * 42.0)).sqrt();
+        let wrist_rms = (wrist_var_sum / n as f32).sqrt();
+        let combined_jitter = pose_rms + wrist_rms * 2.5;
+
+        ((1.0 - combined_jitter / 0.14).clamp(0.0, 1.0)) * 100.0
+    }
 }
 
 #[cfg(test)]
@@ -716,6 +998,189 @@ mod tests {
         assert!((kept[1].score - 0.88).abs() < 1e-6);
     }
 
+    fn straight_hand_landmarks() -> [[f32; 2]; 21] {
+        let mut lm = [[0.0f32; 2]; 21];
+        lm[0] = [0.50, 0.90];
+        // Thumb pointing straight diagonally up-left.
+        lm[1] = [0.44, 0.84];
+        lm[2] = [0.39, 0.79];
+        lm[3] = [0.34, 0.74];
+        lm[4] = [0.29, 0.69];
+        // Four fingers straight upward.
+        let xs = [0.44, 0.50, 0.56, 0.62];
+        for (fi, &x) in xs.iter().enumerate() {
+            let base = 5 + fi * 4;
+            lm[base] = [x, 0.70];
+            lm[base + 1] = [x, 0.55];
+            lm[base + 2] = [x, 0.42];
+            lm[base + 3] = [x, 0.30];
+        }
+        lm
+    }
+
+    #[test]
+    fn computes_per_finger_joint_angles_for_straight_and_bent_fingers() {
+        let mut lm = straight_hand_landmarks();
+        let straight = compute_finger_joint_angles(&lm, 1.0);
+        // Straight middle finger (0->9->10->11 collinear along x=0.50) must be ~180 deg.
+        assert!((straight[0] - 180.0).abs() < 1.0);
+        assert!((straight[2] - 180.0).abs() < 1.0);
+
+        // Bend ring finger PIP (13->14->15) to 90 degrees horizontally.
+        lm[15] = [0.69, 0.55];
+        let bent = compute_finger_joint_angles(&lm, 1.0);
+        assert!(bent[3] < straight[3] - 35.0);
+        assert!((bent[2] - straight[2]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn evaluates_precision_score_and_reports_worst_finger_deviation_hint() {
+        let target_vec = [0.2f32; 42];
+        let target_angles = [170.0, 175.0, 175.0, 172.0, 168.0];
+
+        let exact = evaluate_gesture_precision(
+            &target_vec,
+            &target_vec,
+            &target_angles,
+            &target_angles,
+        );
+        assert!((exact.precision_pct - 100.0).abs() < 1e-4);
+        assert_eq!(exact.deviation_hint.as_deref(), Some("LOCKED"));
+
+        let mut bent_ring = target_angles;
+        bent_ring[3] = 154.0; // -18 deg on Ring finger
+        let off = evaluate_gesture_precision(
+            &target_vec,
+            &target_vec,
+            &bent_ring,
+            &target_angles,
+        );
+        assert!(off.precision_pct < 100.0 && off.precision_pct > 75.0);
+        assert_eq!(off.worst_finger_idx, 3);
+        assert_eq!(off.deviation_hint.as_deref(), Some("Ring -18°"));
+    }
+
+    #[test]
+    fn stability_tracker_scores_steady_hand_high_and_filters_fast_jitter() {
+        let mut tracker = HandStabilityTracker::default();
+        let steady_vec = [0.35f32; 42];
+        let wrist = Vec2::new(0.50, 0.70);
+
+        let first = tracker.push_and_score(steady_vec, wrist);
+        assert!(first < STABILITY_TRIGGER_THRESHOLD);
+        let mut steady_score = 0.0;
+        for _ in 0..5 {
+            steady_score = tracker.push_and_score(steady_vec, wrist);
+        }
+        assert!((steady_score - 100.0).abs() < 1e-4);
+
+        // Sweeping hand rapidly across the camera frame drops stability below trigger threshold.
+        let mut shaky_score = 100.0;
+        for step in 0..5 {
+            let mut v = steady_vec;
+            v[8] += step as f32 * 0.12;
+            let moved_wrist = Vec2::new(0.20 + step as f32 * 0.14, 0.70);
+            shaky_score = tracker.push_and_score(v, moved_wrist);
+        }
+        assert!(shaky_score < STABILITY_TRIGGER_THRESHOLD);
+    }
+
+    #[test]
+    fn fist_and_palm_scale_distinguish_closed_fist_from_pinch_and_open_palm() {
+        // Construct an open palm around wrist (0.50, 0.80).
+        let mut open = [[0.50f32, 0.80]; 21];
+        let x_offsets = [-0.08, -0.04, 0.0, 0.04, 0.08];
+        for f in 0..5 {
+            let base = 1 + f * 4;
+            for j in 0..4 {
+                open[base + j] = [0.50 + x_offsets[f], 0.65 - j as f32 * 0.09];
+            }
+        }
+        assert!(!is_fist_21(&open, 16.0 / 9.0));
+
+        // Curl all 4 non-thumb fingers into a closed fist.
+        let mut fist = open;
+        for &(mcp, pip, dip, tip) in &[
+            (5usize, 6usize, 7usize, 8usize),
+            (9, 10, 11, 12),
+            (13, 14, 15, 16),
+            (17, 18, 19, 20),
+        ] {
+            let mx = fist[mcp][0];
+            fist[pip] = [mx, 0.56];
+            fist[dip] = [mx, 0.64];
+            fist[tip] = [mx, 0.69];
+        }
+        assert!(is_fist_21(&fist, 16.0 / 9.0));
+        assert!(is_fist_hold_21(&fist, 16.0 / 9.0));
+
+        // Pinch gesture (thumb + index meet, middle/ring/pinky extended) must NOT register as fist.
+        let mut pinch = open;
+        pinch[4] = [0.47, 0.48];
+        pinch[8] = [0.48, 0.48];
+        assert!(!is_fist_21(&pinch, 16.0 / 9.0));
+
+        // Moving hand closer to camera scales palm_scale_21 proportionally.
+        let base_scale = palm_scale_21(&pinch, 16.0 / 9.0);
+        let mut closer = pinch;
+        for pt in &mut closer {
+            pt[0] = 0.50 + (pt[0] - 0.50) * 1.4;
+            pt[1] = 0.80 + (pt[1] - 0.80) * 1.4;
+        }
+        let closer_scale = palm_scale_21(&closer, 16.0 / 9.0);
+        assert!(closer_scale > base_scale * 1.35);
+    }
+
+    #[test]
+    fn upright_hand_detects_palm_and_knife_slap_but_rejects_fist_and_downward() {
+        let aspect = 16.0 / 9.0;
+
+        // 1. Flat palm facing camera.
+        let mut palm = [[0.50f32, 0.80]; 21];
+        let x_offsets = [-0.08, -0.04, 0.0, 0.04, 0.08];
+        for f in 0..5 {
+            let base = 1 + f * 4;
+            for j in 0..4 {
+                palm[base + j] = [0.50 + x_offsets[f], 0.64 - j as f32 * 0.09];
+            }
+        }
+        assert!(is_upright_hand_21(&palm, aspect));
+
+        // 2. Sideways knife-hand slap (foreshortened palm width, slightly tilted).
+        let mut knife = [[0.50f32, 0.80]; 21];
+        let knife_x = [-0.015, -0.008, 0.0, 0.006, 0.012];
+        for f in 0..5 {
+            let base = 1 + f * 4;
+            for j in 0..4 {
+                let tilt = -0.015 * (j as f32 + 1.0);
+                knife[base + j] = [0.50 + knife_x[f] + tilt, 0.64 - j as f32 * 0.085];
+            }
+        }
+        assert!(is_upright_hand_21(&knife, aspect));
+
+        // 3. Closed fist must NOT pass upright swipe check.
+        let mut fist = palm;
+        for &(mcp, pip, dip, tip) in &[
+            (5usize, 6usize, 7usize, 8usize),
+            (9, 10, 11, 12),
+            (13, 14, 15, 16),
+            (17, 18, 19, 20),
+        ] {
+            let mx = fist[mcp][0];
+            fist[pip] = [mx, 0.56];
+            fist[dip] = [mx, 0.64];
+            fist[tip] = [mx, 0.69];
+        }
+        assert!(!is_upright_hand_21(&fist, aspect));
+
+        // 4. Downward-pointing hand must NOT pass upright swipe check.
+        let mut downward = palm;
+        for pt in &mut downward {
+            pt[1] = 1.0 - pt[1];
+        }
+        assert!(!is_upright_hand_21(&downward, aspect));
+    }
+
     #[test]
     fn real_onnx_models_load_and_infer_when_present() {
         let model_dir = Path::new("models");
@@ -727,8 +1192,8 @@ mod tests {
         assert!(pipe.has_face());
         assert!(pipe.has_hands());
 
-        let rgba = vec![96u8; 640 * 480 * 4];
-        let (face_ok, palm_ok, hand_ok) = pipe.smoke_verify_all_sessions(&rgba, 640, 480);
+        let rgba = vec![96u8; 640 * 360 * 4];
+        let (face_ok, palm_ok, hand_ok) = pipe.smoke_verify_all_sessions(&rgba, 640, 360);
         assert!(face_ok, "YuNet face session inference failed");
         assert!(palm_ok, "Palm detection session inference failed");
         assert!(hand_ok, "HandPose 21-point session inference failed");

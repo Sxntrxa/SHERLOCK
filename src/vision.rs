@@ -1,28 +1,44 @@
 use crate::audio::AudioState;
-use crate::onnx_vision::{is_open_palm_21, FaceOverlay, OnnxVisionPipeline};
-use crate::optics::{HoloState, OpticsMode};
+use crate::omnicron::OmnicronState;
+use crate::onnx_vision::{
+    average_finger_angles, compute_finger_joint_angles, compute_finger_joint_angles_from_vec42,
+    evaluate_gesture_precision, is_fist_21, is_fist_hold_21, is_upright_hand_21, palm_scale_21,
+    FaceOverlay, HandStabilityTracker, OnnxVisionPipeline, PRECISION_TRIGGER_THRESHOLD,
+    STABILITY_TRIGGER_THRESHOLD,
+};
+use crate::optics::{HoloState, OpticsMode, ZOOM_MAX, ZOOM_MIN};
 use crate::watson::{LogTone, WatsonState};
 use bevy::prelude::*;
-use linux_video::types::{BufferType, CapabilityFlag, ContentType, FourCc, In, Mmap, PixFormat};
+use linux_video::types::{
+    BufferType, CapabilityFlag, CaptureParm, ContentType, FourCc, Fract, In, Mmap, PixFormat,
+};
 use linux_video::Device;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use zune_jpeg::JpegDecoder;
 
 pub const PINCH_ENGAGE: f32 = 0.04;
 pub const PINCH_RELEASE: f32 = 0.06;
-pub const PINCH_DEADZONE: f32 = 0.0032;
-pub const OPEN_PALM_HOLD_SECS: f32 = 1.0;
+pub const FIST_ORBIT_DEADZONE: f32 = 0.0032;
+pub const PINCH_ZOOM_DEADZONE: f32 = 0.03;
+pub const PINCH_ZOOM_GAIN: f32 = 2.6;
+pub const SWIPE_COOLDOWN_SECS: f32 = 0.7;
+pub const SWIPE_BANNER_SECS: f32 = 0.55;
+pub const SWIPE_WINDOW_SECS: f32 = 0.32;
+pub const SWIPE_DROPOUT_TOLERANCE_SECS: f32 = 0.15;
+pub const SWIPE_MIN_DISPLACEMENT: f32 = 0.10;
+pub const SWIPE_MIN_VELOCITY: f32 = 0.45;
+pub const SWIPE_HORIZONTAL_RATIO: f32 = 1.35;
 
 pub const CUSTOM_GESTURE_RECORD_SECS: f32 = 2.0;
-pub const CUSTOM_GESTURE_SIMILARITY_THRESHOLD: f32 = 0.92;
 pub const CUSTOM_GESTURE_HOLD_SECS: f32 = 0.6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +87,8 @@ pub struct CustomGesture {
     pub name: String,
     pub command: GestureCommand,
     pub vector: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finger_angles: Option<[f32; 5]>,
 }
 
 impl CustomGesture {
@@ -81,6 +99,14 @@ impl CustomGesture {
         let mut arr = [0.0f32; 42];
         arr.copy_from_slice(&self.vector);
         Some(arr)
+    }
+
+    pub fn effective_finger_angles(&self) -> Option<[f32; 5]> {
+        if let Some(angles) = self.finger_angles {
+            return Some(angles);
+        }
+        let arr = self.as_array42()?;
+        Some(compute_finger_joint_angles_from_vec42(&arr))
     }
 }
 
@@ -136,6 +162,7 @@ pub fn normalize_hand_landmarks(landmarks: &[[f32; 2]; 21]) -> Option<[f32; 42]>
     Some(out)
 }
 
+#[cfg(test)]
 pub fn cosine_similarity(a: &[f32; 42], b: &[f32; 42]) -> f32 {
     let mut dot = 0.0f32;
     let mut na = 0.0f32;
@@ -172,7 +199,11 @@ pub fn average_hand_vectors(samples: &[[f32; 42]]) -> Option<[f32; 42]> {
 #[derive(Debug, Clone, Default)]
 pub struct CustomMatchOutput {
     pub active_name: Option<String>,
+    pub closest_name: Option<String>,
     pub score: f32,
+    pub precision_pct: f32,
+    pub stability_pct: f32,
+    pub deviation_hint: Option<String>,
     pub progress: f32,
     pub triggered: Option<CustomGesture>,
 }
@@ -183,10 +214,18 @@ pub struct CustomGestureMatcher {
     held_secs: f32,
     // Prevents repeated command firing while user keeps holding the same trained pose.
     latched: bool,
+    stability: HandStabilityTracker,
 }
 
 impl CustomGestureMatcher {
     pub fn reset(&mut self) {
+        self.candidate_name = None;
+        self.held_secs = 0.0;
+        self.latched = false;
+        self.stability.reset();
+    }
+
+    fn clear_hold(&mut self) {
         self.candidate_name = None;
         self.held_secs = 0.0;
         self.latched = false;
@@ -195,26 +234,60 @@ impl CustomGestureMatcher {
     pub fn update(
         &mut self,
         hand_vec: &[f32; 42],
+        live_angles: &[f32; 5],
+        wrist_pos: Vec2,
         gestures: &[CustomGesture],
         dt_secs: f32,
     ) -> CustomMatchOutput {
-        let mut best: Option<(&CustomGesture, f32)> = None;
+        let stability_pct = self.stability.push_and_score(*hand_vec, wrist_pos);
+        if gestures.is_empty() {
+            self.clear_hold();
+            return CustomMatchOutput {
+                stability_pct,
+                ..Default::default()
+            };
+        }
+
+        let mut best: Option<(&CustomGesture, crate::onnx_vision::GesturePrecisionMetrics)> = None;
         for g in gestures {
-            let Some(ref_vec) = g.as_array42() else {
+            let (Some(ref_vec), Some(ref_angles)) = (g.as_array42(), g.effective_finger_angles())
+            else {
                 continue;
             };
-            let sim = cosine_similarity(hand_vec, &ref_vec);
-            if sim >= CUSTOM_GESTURE_SIMILARITY_THRESHOLD {
-                if best.map(|(_, s)| sim > s).unwrap_or(true) {
-                    best = Some((g, sim));
-                }
+            let metrics = evaluate_gesture_precision(hand_vec, &ref_vec, live_angles, &ref_angles);
+            if best
+                .as_ref()
+                .map(|(_, m)| metrics.precision_pct > m.precision_pct)
+                .unwrap_or(true)
+            {
+                best = Some((g, metrics));
             }
         }
 
-        let Some((matched, score)) = best else {
-            self.reset();
-            return CustomMatchOutput::default();
+        let Some((matched, metrics)) = best else {
+            self.clear_hold();
+            return CustomMatchOutput {
+                stability_pct,
+                ..Default::default()
+            };
         };
+
+        let qualifies = metrics.precision_pct >= PRECISION_TRIGGER_THRESHOLD
+            && stability_pct >= STABILITY_TRIGGER_THRESHOLD;
+
+        if !qualifies {
+            self.clear_hold();
+            return CustomMatchOutput {
+                active_name: None,
+                closest_name: Some(matched.name.clone()),
+                score: metrics.cosine,
+                precision_pct: metrics.precision_pct,
+                stability_pct,
+                deviation_hint: metrics.deviation_hint,
+                progress: 0.0,
+                triggered: None,
+            };
+        }
 
         let same_candidate = self.candidate_name.as_deref() == Some(matched.name.as_str());
         if !same_candidate {
@@ -226,7 +299,11 @@ impl CustomGestureMatcher {
         if self.latched {
             return CustomMatchOutput {
                 active_name: Some(matched.name.clone()),
-                score,
+                closest_name: Some(matched.name.clone()),
+                score: metrics.cosine,
+                precision_pct: metrics.precision_pct,
+                stability_pct,
+                deviation_hint: metrics.deviation_hint,
                 progress: 1.0,
                 triggered: None,
             };
@@ -238,14 +315,22 @@ impl CustomGestureMatcher {
             self.latched = true;
             CustomMatchOutput {
                 active_name: Some(matched.name.clone()),
-                score,
+                closest_name: Some(matched.name.clone()),
+                score: metrics.cosine,
+                precision_pct: metrics.precision_pct,
+                stability_pct,
+                deviation_hint: metrics.deviation_hint,
                 progress: 1.0,
                 triggered: Some(matched.clone()),
             }
         } else {
             CustomMatchOutput {
                 active_name: Some(matched.name.clone()),
-                score,
+                closest_name: Some(matched.name.clone()),
+                score: metrics.cosine,
+                precision_pct: metrics.precision_pct,
+                stability_pct,
+                deviation_hint: metrics.deviation_hint,
                 progress,
                 triggered: None,
             }
@@ -258,42 +343,75 @@ struct GestureRecorder {
     command: GestureCommand,
     elapsed_secs: f32,
     samples: Vec<[f32; 42]>,
+    angle_samples: Vec<[f32; 5]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveGesture {
     None,
-    OrbitPinch,
+    PinchZoom,
+    FistOrbit,
     ExplodeDualPinch,
-    OpenPalmHold,
-    ResetTriggered,
+    SwipeNext,
+    SwipePrev,
 }
 
 impl ActiveGesture {
     pub fn hud_badge(self) -> &'static str {
         match self {
             Self::None => "IDLE",
-            Self::OrbitPinch => "1-HAND ORBIT",
-            Self::ExplodeDualPinch => "2-HAND EXPLODE",
-            Self::OpenPalmHold | Self::ResetTriggered => "RESETTING...",
+            Self::PinchZoom => "SPATIAL: PINCH ZOOM",
+            Self::FistOrbit => "SPATIAL: FIST ORBIT",
+            Self::ExplodeDualPinch => "SPATIAL: 2-HAND EXPLODE",
+            Self::SwipeNext => "SPATIAL: SWIPE NEXT",
+            Self::SwipePrev => "SPATIAL: SWIPE PREV",
         }
     }
+
+    pub fn blocks_custom_matcher(self) -> bool {
+        matches!(
+            self,
+            Self::PinchZoom | Self::FistOrbit | Self::ExplodeDualPinch
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwipeDirection {
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HandSample {
     pub landmarks: [[f32; 2]; 21],
+    pub wrist: Vec2,
+    pub palm_center: Vec2,
+    pub swipe_anchor: Vec2,
+    pub palm_scale: f32,
     pub thumb_tip: Vec2,
     pub index_tip: Vec2,
-    pub open_palm: bool,
+    pub is_fist: bool,
+    pub fist_hold: bool,
+    pub is_upright: bool,
 }
 
 impl HandSample {
-    pub fn from_landmarks(landmarks: [[f32; 2]; 21]) -> Self {
+    pub fn from_landmarks_with_aspect(landmarks: [[f32; 2]; 21], aspect_ratio: f32) -> Self {
+        let wrist = Vec2::from_array(landmarks[0]);
+        let mid_mcp = Vec2::from_array(landmarks[9]);
+        let middle_tip = Vec2::from_array(landmarks[12]);
+        let palm_center = (wrist + mid_mcp) * 0.5;
         Self {
+            wrist,
+            palm_center,
+            swipe_anchor: (palm_center + middle_tip) * 0.5,
+            palm_scale: palm_scale_21(&landmarks, aspect_ratio),
             thumb_tip: Vec2::from_array(landmarks[4]),
             index_tip: Vec2::from_array(landmarks[8]),
-            open_palm: is_open_palm_21(&landmarks),
+            is_fist: is_fist_21(&landmarks, aspect_ratio),
+            fist_hold: is_fist_hold_21(&landmarks, aspect_ratio),
+            is_upright: is_upright_hand_21(&landmarks, aspect_ratio),
             landmarks,
         }
     }
@@ -304,6 +422,8 @@ pub struct HandOverlay {
     pub landmarks: [[f32; 2]; 21],
     pub pinched: bool,
     pub pinch_centroid: Vec2,
+    pub is_fist: bool,
+    pub palm_center: Vec2,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -323,10 +443,10 @@ pub struct LandmarkFrame {
 pub struct GestureDelta {
     pub head_offset: Option<Vec3>,
     pub rotate_delta: Option<Vec2>,
+    pub zoom_target: Option<f32>,
     pub explode_target: Option<f32>,
-    pub reset_triggered: bool,
+    pub swipe: Option<SwipeDirection>,
     pub gesture: Option<ActiveGesture>,
-    pub open_palm_progress: f32,
     pub hands_overlay: Vec<HandOverlay>,
     pub span_overlay: Option<SpanOverlay>,
 }
@@ -337,13 +457,19 @@ pub struct GestureProcessor {
     head_origin_bias: Vec3,
     last_raw_head: Option<Vec3>,
     pinch_states: [bool; 2],
-    single_pinch_pos: Option<Vec2>,
+    fist_engaged: bool,
+    fist_orbit_pos: Option<Vec2>,
+    pinch_zoom_baseline_scale: Option<f32>,
+    pinch_zoom_baseline_zoom: f32,
+    smoothed_pinch_scale: f32,
     dual_span_baseline: Option<f32>,
     dual_explode_baseline: f32,
     smoothed_span: f32,
-    open_palm_held_secs: f32,
-    // Stays latched after a reset until the user closes or lowers their open palm.
-    open_palm_latched: bool,
+    swipe_trail: VecDeque<(Vec2, f32)>,
+    swipe_missing_secs: f32,
+    swipe_cooldown_secs: f32,
+    swipe_banner_secs: f32,
+    last_swipe_gesture: Option<ActiveGesture>,
 }
 
 impl Default for GestureProcessor {
@@ -353,12 +479,19 @@ impl Default for GestureProcessor {
             head_origin_bias: Vec3::ZERO,
             last_raw_head: None,
             pinch_states: [false, false],
-            single_pinch_pos: None,
+            fist_engaged: false,
+            fist_orbit_pos: None,
+            pinch_zoom_baseline_scale: None,
+            pinch_zoom_baseline_zoom: 1.0,
+            smoothed_pinch_scale: 0.0,
             dual_span_baseline: None,
             dual_explode_baseline: 0.0,
             smoothed_span: 0.0,
-            open_palm_held_secs: 0.0,
-            open_palm_latched: false,
+            swipe_trail: VecDeque::with_capacity(10),
+            swipe_missing_secs: 0.0,
+            swipe_cooldown_secs: 0.0,
+            swipe_banner_secs: 0.0,
+            last_swipe_gesture: None,
         }
     }
 }
@@ -366,15 +499,39 @@ impl Default for GestureProcessor {
 impl GestureProcessor {
     pub fn reset(&mut self) {
         self.pinch_states = [false, false];
-        self.single_pinch_pos = None;
+        self.fist_engaged = false;
+        self.fist_orbit_pos = None;
+        self.pinch_zoom_baseline_scale = None;
         self.dual_span_baseline = None;
-        self.open_palm_held_secs = 0.0;
-        self.open_palm_latched = false;
+        self.swipe_trail.clear();
+        self.swipe_missing_secs = 0.0;
+        self.swipe_cooldown_secs = 0.0;
+        self.swipe_banner_secs = 0.0;
+        self.last_swipe_gesture = None;
     }
 
-    pub fn reset_open_palm(&mut self) {
-        self.open_palm_held_secs = 0.0;
-        self.open_palm_latched = false;
+    pub fn clear_spatial_motion(&mut self) {
+        self.pinch_states = [false, false];
+        self.fist_engaged = false;
+        self.fist_orbit_pos = None;
+        self.pinch_zoom_baseline_scale = None;
+        self.dual_span_baseline = None;
+        self.swipe_trail.clear();
+        self.swipe_missing_secs = 0.0;
+        self.swipe_banner_secs = 0.0;
+        self.last_swipe_gesture = None;
+    }
+
+    fn note_swipe_dropout(&mut self, dt: f32) {
+        if self.swipe_trail.is_empty() {
+            self.swipe_missing_secs = 0.0;
+            return;
+        }
+        self.swipe_missing_secs += dt;
+        if self.swipe_missing_secs > SWIPE_DROPOUT_TOLERANCE_SECS {
+            self.swipe_trail.clear();
+            self.swipe_missing_secs = 0.0;
+        }
     }
 
     pub fn recenter_head(&mut self) {
@@ -392,9 +549,20 @@ impl GestureProcessor {
         frame: &LandmarkFrame,
         dt_secs: f32,
         current_explode: f32,
+        current_zoom: f32,
         smoothing: f32,
+        has_hologram_cards: bool,
     ) -> GestureDelta {
         let mut out = GestureDelta::default();
+        let dt = dt_secs.max(0.0);
+
+        self.swipe_cooldown_secs = (self.swipe_cooldown_secs - dt).max(0.0);
+        if self.swipe_banner_secs > 0.0 {
+            self.swipe_banner_secs = (self.swipe_banner_secs - dt).max(0.0);
+            if self.swipe_banner_secs <= 0.0 {
+                self.last_swipe_gesture = None;
+            }
+        }
 
         let alpha = smoothing.clamp(0.05, 0.85);
         let head_alpha = (alpha * 0.8).clamp(0.05, 0.75);
@@ -407,31 +575,62 @@ impl GestureProcessor {
         }
 
         if frame.hands.is_empty() {
-            self.reset();
-            out.gesture = Some(ActiveGesture::None);
+            self.pinch_states = [false, false];
+            self.fist_engaged = false;
+            self.fist_orbit_pos = None;
+            self.pinch_zoom_baseline_scale = None;
+            self.dual_span_baseline = None;
+            // Preserve swipe_trail briefly across <= 150ms motion-blur dropouts during fast slaps.
+            if has_hologram_cards && self.swipe_cooldown_secs <= 0.0 {
+                self.note_swipe_dropout(dt);
+            } else {
+                self.swipe_trail.clear();
+                self.swipe_missing_secs = 0.0;
+            }
+            out.gesture = Some(self.last_swipe_gesture.unwrap_or(ActiveGesture::None));
             return out;
         }
 
-        let mut pinched_centroids: Vec<Vec2> = Vec::with_capacity(2);
+        let mut pinched_hands: Vec<(Vec2, f32)> = Vec::with_capacity(2);
+        let mut primary_is_fist = false;
+
         for (idx, hand) in frame.hands.iter().take(2).enumerate() {
-            let pinch_dist = hand.thumb_tip.distance(hand.index_tip);
-            let mut pinched = self.pinch_states[idx];
-            if !pinched && pinch_dist < PINCH_ENGAGE {
-                pinched = true;
-            } else if pinched && pinch_dist > PINCH_RELEASE {
-                pinched = false;
+            let is_fist = if idx == 0 && self.fist_engaged {
+                hand.fist_hold
+            } else {
+                hand.is_fist
+            };
+            if idx == 0 {
+                primary_is_fist = is_fist;
             }
-            self.pinch_states[idx] = pinched;
+
+            // A closed fist suppresses thumb-index pinch so tight fists never misfire zoom.
+            let pinched = if is_fist {
+                self.pinch_states[idx] = false;
+                false
+            } else {
+                let pinch_dist = hand.thumb_tip.distance(hand.index_tip);
+                let mut state = self.pinch_states[idx];
+                if !state && pinch_dist < PINCH_ENGAGE {
+                    state = true;
+                } else if state && pinch_dist > PINCH_RELEASE {
+                    state = false;
+                }
+                self.pinch_states[idx] = state;
+                state
+            };
 
             let centroid = (hand.thumb_tip + hand.index_tip) * 0.5;
             out.hands_overlay.push(HandOverlay {
                 landmarks: hand.landmarks,
                 pinched,
                 pinch_centroid: centroid,
+                is_fist,
+                palm_center: hand.palm_center,
             });
 
             if pinched {
-                pinched_centroids.push(centroid);
+                pinched_hands.push((centroid, hand.palm_scale));
             }
         }
 
@@ -439,14 +638,21 @@ impl GestureProcessor {
             self.pinch_states[1] = false;
         }
 
-        if pinched_centroids.len() == 2 {
-            self.single_pinch_pos = None;
-            self.open_palm_held_secs = 0.0;
-            self.open_palm_latched = false;
+        // Priority 1: Two-hand dual pinch span -> Explode Assembly.
+        if pinched_hands.len() == 2 {
+            self.fist_engaged = false;
+            self.fist_orbit_pos = None;
+            self.pinch_zoom_baseline_scale = None;
+            self.swipe_trail.clear();
+            self.swipe_missing_secs = 0.0;
+            self.swipe_banner_secs = 0.0;
+            self.last_swipe_gesture = None;
 
-            let raw_span = pinched_centroids[0].distance(pinched_centroids[1]);
+            let c0 = pinched_hands[0].0;
+            let c1 = pinched_hands[1].0;
+            let raw_span = c0.distance(c1);
             out.span_overlay = Some(SpanOverlay {
-                points: [pinched_centroids[0], pinched_centroids[1]],
+                points: [c0, c1],
                 distance: raw_span,
             });
 
@@ -469,59 +675,146 @@ impl GestureProcessor {
 
         self.dual_span_baseline = None;
 
-        if pinched_centroids.len() == 1 {
-            self.open_palm_held_secs = 0.0;
-            self.open_palm_latched = false;
-            let target = pinched_centroids[0];
-            match self.single_pinch_pos {
+        // Priority 2: Closed fist drag -> smooth 3D Fist Orbit from wrist motion.
+        if primary_is_fist {
+            self.fist_engaged = true;
+            self.pinch_zoom_baseline_scale = None;
+            self.swipe_trail.clear();
+            self.swipe_missing_secs = 0.0;
+            self.swipe_banner_secs = 0.0;
+            self.last_swipe_gesture = None;
+
+            let target = frame.hands[0].wrist;
+            match self.fist_orbit_pos {
                 None => {
-                    self.single_pinch_pos = Some(target);
+                    self.fist_orbit_pos = Some(target);
                 }
                 Some(prev) => {
                     let next = prev.lerp(target, alpha);
                     let delta = next - prev;
                     let dist = delta.length();
-                    if dist > PINCH_DEADZONE {
-                        self.single_pinch_pos = Some(next);
-                        // Subtract deadzone radius continuously to avoid a jump when leaving rest.
-                        let effective = delta * ((dist - PINCH_DEADZONE) / dist);
-                        // Coordinates are already mirrored horizontally so moving hand right orbits right.
+                    if dist > FIST_ORBIT_DEADZONE {
+                        self.fist_orbit_pos = Some(next);
+                        // Subtract deadzone radius continuously so leaving rest feels seamless.
+                        let effective = delta * ((dist - FIST_ORBIT_DEADZONE) / dist);
                         out.rotate_delta = Some(Vec2::new(effective.x * 6.0, effective.y * 4.5));
                     }
                 }
             }
-            out.gesture = Some(ActiveGesture::OrbitPinch);
+            out.gesture = Some(ActiveGesture::FistOrbit);
             return out;
         }
 
-        self.single_pinch_pos = None;
+        self.fist_engaged = false;
+        self.fist_orbit_pos = None;
 
-        let any_open_palm = frame.hands.iter().any(|h| h.open_palm);
-        if any_open_palm {
-            if self.open_palm_latched {
-                out.open_palm_progress = 1.0;
-                out.gesture = Some(ActiveGesture::ResetTriggered);
-                return out;
+        // Priority 3: Single-hand pinch + depth push/pull -> Pinch-to-Zoom (0.4x - 2.5x).
+        if pinched_hands.len() == 1 {
+            self.swipe_trail.clear();
+            self.swipe_missing_secs = 0.0;
+            self.swipe_banner_secs = 0.0;
+            self.last_swipe_gesture = None;
+
+            let raw_scale = pinched_hands[0].1.max(0.02);
+            match self.pinch_zoom_baseline_scale {
+                None => {
+                    self.pinch_zoom_baseline_scale = Some(raw_scale);
+                    self.smoothed_pinch_scale = raw_scale;
+                    self.pinch_zoom_baseline_zoom = current_zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+                }
+                Some(baseline) => {
+                    self.smoothed_pinch_scale += (raw_scale - self.smoothed_pinch_scale) * alpha;
+                    let ratio_delta = (self.smoothed_pinch_scale - baseline) / baseline;
+                    if ratio_delta.abs() > PINCH_ZOOM_DEADZONE {
+                        let effective =
+                            ratio_delta.signum() * (ratio_delta.abs() - PINCH_ZOOM_DEADZONE);
+                        let target_zoom = (self.pinch_zoom_baseline_zoom
+                            + effective * PINCH_ZOOM_GAIN)
+                            .clamp(ZOOM_MIN, ZOOM_MAX);
+                        out.zoom_target = Some(target_zoom);
+                    }
+                }
             }
+            out.gesture = Some(ActiveGesture::PinchZoom);
+            return out;
+        }
 
-            self.open_palm_held_secs += dt_secs.max(0.0);
-            let progress = (self.open_palm_held_secs / OPEN_PALM_HOLD_SECS).clamp(0.0, 1.0);
-            out.open_palm_progress = progress;
+        self.pinch_zoom_baseline_scale = None;
 
-            if self.open_palm_held_secs >= OPEN_PALM_HOLD_SECS {
-                self.open_palm_held_secs = 0.0;
-                self.open_palm_latched = true;
-                out.reset_triggered = true;
-                out.gesture = Some(ActiveGesture::ResetTriggered);
+        // Priority 4: Vertical-Hand Slap Swipe when hologram cards are active.
+        if has_hologram_cards && self.swipe_cooldown_secs <= 0.0 {
+            let primary = &frame.hands[0];
+            if primary.is_upright {
+                let interval_dt = (dt + self.swipe_missing_secs).max(0.008);
+                self.swipe_missing_secs = 0.0;
+                self.swipe_trail.push_back((primary.swipe_anchor, interval_dt));
+
+                while self.swipe_trail.len() > 2 {
+                    let total_window: f32 =
+                        self.swipe_trail.iter().skip(1).map(|(_, t)| *t).sum();
+                    if total_window > SWIPE_WINDOW_SECS || self.swipe_trail.len() > 10 {
+                        self.swipe_trail.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+
+                if self.swipe_trail.len() >= 2 {
+                    let end_pos = self.swipe_trail[self.swipe_trail.len() - 1].0;
+                    let mut elapsed = 0.0f32;
+                    let mut detected_dir: Option<SwipeDirection> = None;
+
+                    // Scan suffixes from newest back to oldest so preceding lifts/wind-ups do not cancel a flick.
+                    for idx in (0..self.swipe_trail.len() - 1).rev() {
+                        elapsed += self.swipe_trail[idx + 1].1;
+                        if elapsed > SWIPE_WINDOW_SECS {
+                            break;
+                        }
+                        let start_pos = self.swipe_trail[idx].0;
+                        let diff = end_pos - start_pos;
+                        let vx = diff.x / elapsed.max(0.016);
+                        let horizontal_dominant =
+                            diff.x.abs() > diff.y.abs() * SWIPE_HORIZONTAL_RATIO;
+
+                        if diff.x.abs() >= SWIPE_MIN_DISPLACEMENT
+                            && vx.abs() >= SWIPE_MIN_VELOCITY
+                            && horizontal_dominant
+                        {
+                            detected_dir = Some(if diff.x < 0.0 {
+                                SwipeDirection::Left
+                            } else {
+                                SwipeDirection::Right
+                            });
+                            break;
+                        }
+                    }
+
+                    if let Some(dir) = detected_dir {
+                        let gesture = match dir {
+                            SwipeDirection::Left => ActiveGesture::SwipeNext,
+                            SwipeDirection::Right => ActiveGesture::SwipePrev,
+                        };
+                        self.swipe_cooldown_secs = SWIPE_COOLDOWN_SECS;
+                        self.swipe_banner_secs = SWIPE_BANNER_SECS;
+                        self.last_swipe_gesture = Some(gesture);
+                        self.swipe_trail.clear();
+                        self.swipe_missing_secs = 0.0;
+                        out.swipe = Some(dir);
+                        out.gesture = Some(gesture);
+                        return out;
+                    }
+                }
             } else {
-                out.gesture = Some(ActiveGesture::OpenPalmHold);
+                // Brief non-upright wobble during fast slap motion uses the same <= 150ms dropout window.
+                self.note_swipe_dropout(dt);
             }
-            return out;
+        } else {
+            self.swipe_trail.clear();
+            self.swipe_missing_secs = 0.0;
         }
 
-        self.open_palm_held_secs = 0.0;
-        self.open_palm_latched = false;
-        out.gesture = Some(ActiveGesture::None);
+        // Open / relaxed hand returns to IDLE immediately so CustomGestureMatcher has full control.
+        out.gesture = Some(self.last_swipe_gesture.unwrap_or(ActiveGesture::None));
         out
     }
 }
@@ -553,18 +846,66 @@ enum WorkerEvent {
         width: u32,
         height: u32,
         pixel_format: String,
+    },
+    OnnxReady {
         onnx_hands: bool,
         onnx_face: bool,
         onnx_note: Option<String>,
     },
-    Frame {
+    AiResult {
         landmarks: LandmarkFrame,
         dt_secs: f32,
-        vision_fps: f32,
-        frames_captured: u64,
+        ai_fps: f32,
+        frame_aspect: f32,
     },
     Error(String),
     Stopped,
+}
+
+struct SharedAiSlot {
+    state: Mutex<(Option<Arc<PreviewFrame>>, bool)>,
+    notify: Condvar,
+}
+
+impl SharedAiSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((None, false)),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn publish(&self, frame: Arc<PreviewFrame>) {
+        if let Ok(mut guard) = self.state.lock() {
+            if !guard.1 {
+                // Drop any unread older frame so ONNX always processes the newest sensor image.
+                guard.0 = Some(frame);
+                self.notify.notify_one();
+            }
+        }
+    }
+
+    fn take_blocking(&self, stop_flag: &AtomicBool) -> Option<Arc<PreviewFrame>> {
+        let mut guard = self.state.lock().ok()?;
+        while guard.0.is_none() {
+            if guard.1 || stop_flag.load(Ordering::Acquire) {
+                return None;
+            }
+            guard = self.notify.wait(guard).ok()?;
+        }
+        if guard.1 || stop_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        guard.0.take()
+    }
+
+    fn wake_all(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.1 = true;
+            guard.0 = None;
+            self.notify.notify_all();
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -572,9 +913,11 @@ pub struct VisionState {
     pub status: VisionStatus,
     pub detail: String,
     pub gesture: ActiveGesture,
-    pub open_palm_progress: f32,
+    pub spatial_control_enabled: bool,
     pub frames_captured: u64,
-    pub vision_fps: f32,
+    pub cam_fps: f32,
+    pub ai_fps: f32,
+    pub frame_aspect: f32,
     pub preview_visible: bool,
     pub gesture_smoothing: f32,
     pub hands_overlay: Vec<HandOverlay>,
@@ -585,6 +928,10 @@ pub struct VisionState {
     pub custom_gesture_label: Option<String>,
     pub custom_gesture_progress: f32,
     pub custom_gesture_score: f32,
+    pub closest_gesture_name: Option<String>,
+    pub precision_pct: f32,
+    pub stability_pct: f32,
+    pub deviation_hint: Option<String>,
     pub recording_gesture_name: Option<String>,
     pub recording_progress: f32,
     pub trainer_status: Option<String>,
@@ -593,8 +940,10 @@ pub struct VisionState {
     custom_matcher: CustomGestureMatcher,
     stop_flag: Option<Arc<AtomicBool>>,
     preview_upload_enabled: Arc<AtomicBool>,
-    latest_preview: Arc<Mutex<Option<PreviewFrame>>>,
+    latest_preview: Arc<Mutex<Option<Arc<PreviewFrame>>>>,
     preview_seq: Arc<AtomicU64>,
+    cam_fps_atomic: Arc<AtomicU32>,
+    frames_captured_atomic: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
     event_rx: Option<Mutex<Receiver<WorkerEvent>>>,
 }
@@ -605,11 +954,13 @@ impl Default for VisionState {
         let custom_gestures = load_custom_gestures(&gestures_path);
         Self {
             status: VisionStatus::Off,
-            detail: "Camera off. Mouse Fallback active (drag orbit, scroll explode, R reset, P Ghost, V Preview).".to_string(),
+            detail: "Camera off. Mouse Fallback active (drag orbit, wheel zoom, Shift+wheel explode, R reset, P Ghost, V Preview).".to_string(),
             gesture: ActiveGesture::None,
-            open_palm_progress: 0.0,
+            spatial_control_enabled: true,
             frames_captured: 0,
-            vision_fps: 0.0,
+            cam_fps: 0.0,
+            ai_fps: 0.0,
+            frame_aspect: 16.0 / 9.0,
             preview_visible: true,
             gesture_smoothing: 0.30,
             hands_overlay: Vec::new(),
@@ -620,6 +971,10 @@ impl Default for VisionState {
             custom_gesture_label: None,
             custom_gesture_progress: 0.0,
             custom_gesture_score: 0.0,
+            closest_gesture_name: None,
+            precision_pct: 0.0,
+            stability_pct: 0.0,
+            deviation_hint: None,
             recording_gesture_name: None,
             recording_progress: 0.0,
             trainer_status: None,
@@ -630,6 +985,8 @@ impl Default for VisionState {
             preview_upload_enabled: Arc::new(AtomicBool::new(true)),
             latest_preview: Arc::new(Mutex::new(None)),
             preview_seq: Arc::new(AtomicU64::new(0)),
+            cam_fps_atomic: Arc::new(AtomicU32::new(0)),
+            frames_captured_atomic: Arc::new(AtomicU64::new(0)),
             worker: None,
             event_rx: None,
         }
@@ -645,6 +1002,12 @@ impl VisionState {
         self.recorder.is_some()
     }
 
+    pub fn reset_spatial_gesture(&mut self) {
+        self.processor.clear_spatial_motion();
+        self.gesture = ActiveGesture::None;
+        self.span_overlay = None;
+    }
+
     pub fn hud_gesture_badge(&self) -> String {
         if let Some(name) = &self.recording_gesture_name {
             let pct = (self.recording_progress * 100.0).round() as u32;
@@ -652,6 +1015,9 @@ impl VisionState {
         }
         if let Some(name) = &self.custom_gesture_label {
             return name.clone();
+        }
+        if !self.spatial_control_enabled {
+            return "SPATIAL OFF".to_string();
         }
         self.gesture.hud_badge().to_string()
     }
@@ -666,10 +1032,16 @@ impl VisionState {
             self.trainer_status = Some("กรุณาเปิดกล้อง (Camera: On) ก่อนบันทึกท่ามือ".to_string());
             return;
         }
+        self.processor.clear_spatial_motion();
+        self.gesture = ActiveGesture::None;
         self.custom_matcher.reset();
         self.custom_gesture_label = None;
         self.custom_gesture_progress = 0.0;
         self.custom_gesture_score = 0.0;
+        self.closest_gesture_name = None;
+        self.precision_pct = 0.0;
+        self.stability_pct = 0.0;
+        self.deviation_hint = None;
         self.recording_gesture_name = Some(trimmed.to_string());
         self.recording_progress = 0.0;
         self.trainer_status = Some(format!("ค้างท่ามือ '{trimmed}' ไว้ 2 วินาที..."));
@@ -678,6 +1050,7 @@ impl VisionState {
             command,
             elapsed_secs: 0.0,
             samples: Vec::with_capacity(64),
+            angle_samples: Vec::with_capacity(64),
         });
     }
 
@@ -687,6 +1060,9 @@ impl VisionState {
         }
         let removed = self.custom_gestures.remove(index);
         self.custom_matcher.reset();
+        self.closest_gesture_name = None;
+        self.precision_pct = 0.0;
+        self.deviation_hint = None;
         match save_custom_gestures(&self.gestures_path, &self.custom_gestures) {
             Ok(()) => {
                 self.trainer_status = Some(format!("ลบท่ามือ '{}' แล้วครับ", removed.name));
@@ -705,7 +1081,7 @@ impl VisionState {
         self.preview_seq.load(Ordering::Acquire)
     }
 
-    pub fn take_latest_preview_frame(&self) -> Option<PreviewFrame> {
+    pub fn take_latest_preview_frame(&self) -> Option<Arc<PreviewFrame>> {
         self.latest_preview.lock().ok().and_then(|mut slot| slot.take())
     }
 
@@ -730,11 +1106,23 @@ impl VisionState {
         let preview_flag = Arc::clone(&self.preview_upload_enabled);
         let latest_preview = Arc::clone(&self.latest_preview);
         let preview_seq = Arc::clone(&self.preview_seq);
+        let cam_fps_atomic = Arc::clone(&self.cam_fps_atomic);
+        let frames_atomic = Arc::clone(&self.frames_captured_atomic);
+        cam_fps_atomic.store(0, Ordering::Relaxed);
+        frames_atomic.store(0, Ordering::Relaxed);
 
         let handle = thread::Builder::new()
-            .name("sherlock-v4l2-vision".to_string())
+            .name("sherlock-v4l2-capture".to_string())
             .spawn(move || {
-                v4l2_capture_worker(stop_clone, preview_flag, latest_preview, preview_seq, tx)
+                v4l2_capture_worker(
+                    stop_clone,
+                    preview_flag,
+                    latest_preview,
+                    preview_seq,
+                    cam_fps_atomic,
+                    frames_atomic,
+                    tx,
+                )
             })
             .ok();
 
@@ -742,7 +1130,7 @@ impl VisionState {
             self.stop_flag = Some(stop_flag);
             self.worker = Some(h);
             self.event_rx = Some(Mutex::new(rx));
-            self.detail = "Opening native Linux V4L2 camera at 640x480...".to_string();
+            self.detail = "Opening native Linux V4L2 camera at 1280x720 MJPG 30 FPS...".to_string();
         } else {
             self.status = VisionStatus::FallbackError("Thread spawn failed".to_string());
             self.detail = "Failed to start V4L2 capture thread. Mouse Fallback active.".to_string();
@@ -765,20 +1153,25 @@ impl VisionState {
         self.custom_gesture_label = None;
         self.custom_gesture_progress = 0.0;
         self.custom_gesture_score = 0.0;
+        self.closest_gesture_name = None;
+        self.precision_pct = 0.0;
+        self.stability_pct = 0.0;
+        self.deviation_hint = None;
         self.status = VisionStatus::Off;
         self.gesture = ActiveGesture::None;
-        self.open_palm_progress = 0.0;
         self.frames_captured = 0;
-        self.vision_fps = 0.0;
+        self.cam_fps = 0.0;
+        self.ai_fps = 0.0;
+        self.frame_aspect = 16.0 / 9.0;
+        self.cam_fps_atomic.store(0, Ordering::Relaxed);
+        self.frames_captured_atomic.store(0, Ordering::Relaxed);
         self.hands_overlay.clear();
         self.face_overlay = None;
         self.span_overlay = None;
         if let Ok(mut slot) = self.latest_preview.lock() {
             *slot = None;
         }
-        self.detail =
-            "Camera off. Mouse Fallback active (drag orbit, scroll explode, R reset, P Ghost, V Preview)."
-                .to_string();
+        self.detail = "Camera off. Mouse Fallback active (drag orbit, wheel zoom, Shift+wheel explode, R reset, P Ghost, V Preview).".to_string();
     }
 }
 
@@ -828,6 +1221,18 @@ fn model_directory() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("models"))
 }
 
+fn request_v4l2_30fps(dev: &Device) {
+    if let Ok(mut parm) = dev.param(BufferType::VideoCapture) {
+        if let Some(cap) = parm.try_mut::<CaptureParm>() {
+            let mut tpf = Fract::default();
+            tpf.set_numerator(1);
+            tpf.set_denominator(30);
+            cap.set_time_per_frame(tpf);
+        }
+        let _ = dev.set_param(&mut parm);
+    }
+}
+
 fn open_first_v4l2_camera() -> Result<(String, Device, u32, u32, PixelEncoding), String> {
     let devices = Device::list().map_err(|e| format!("Cannot enumerate /dev/video*: {e}"))?;
     let mut candidates: Vec<PathBuf> = devices.filter_map(|d| d.ok()).collect();
@@ -858,24 +1263,37 @@ fn open_first_v4l2_camera() -> Result<(String, Device, u32, u32, PixelEncoding),
         }
 
         let mut negotiated_w = 640u32;
-        let mut negotiated_h = 480u32;
-        let mut encoding = PixelEncoding::Yuyv;
+        let mut negotiated_h = 360u32;
+        let mut encoding = PixelEncoding::Mjpg;
 
         if let Ok(mut fmt) = dev.format(BufferType::VideoCapture) {
-            // Prefer MJPG or YUYV at 640x480 for fast native decoding on Linux UVC webcams.
-            for preferred in [FourCc::Mjpeg, FourCc::Yuyv] {
+            // Prioritize 16:9 MJPG @ 30 FPS (1280x720 -> 640x360) before YUYV or 4:3 fallbacks.
+            let preferred_modes: [(u32, u32, FourCc, bool); 5] = [
+                (1280, 720, FourCc::Mjpeg, true),
+                (640, 360, FourCc::Mjpeg, true),
+                (640, 360, FourCc::Yuyv, true),
+                (640, 480, FourCc::Mjpeg, false),
+                (640, 480, FourCc::Yuyv, false),
+            ];
+
+            for (req_w, req_h, req_fc, require_exact) in preferred_modes {
                 if let Some(pix) = fmt.try_mut::<PixFormat>() {
-                    pix.set_width(640);
-                    pix.set_height(480);
-                    pix.set_pixel_format(preferred);
+                    pix.set_width(req_w);
+                    pix.set_height(req_h);
+                    pix.set_pixel_format(req_fc);
                 }
                 if dev.set_format(&mut fmt).is_ok() {
                     if let Some(pix) = fmt.try_ref::<PixFormat>() {
                         if let Some(enc) = PixelEncoding::from_fourcc(pix.pixel_format()) {
-                            negotiated_w = pix.width();
-                            negotiated_h = pix.height();
-                            encoding = enc;
-                            break;
+                            let exact_match = pix.width() == req_w
+                                && pix.height() == req_h
+                                && pix.pixel_format() == req_fc;
+                            if exact_match || !require_exact {
+                                negotiated_w = pix.width();
+                                negotiated_h = pix.height();
+                                encoding = enc;
+                                break;
+                            }
                         }
                     }
                 }
@@ -891,6 +1309,8 @@ fn open_first_v4l2_camera() -> Result<(String, Device, u32, u32, PixelEncoding),
                 }
             }
         }
+
+        request_v4l2_30fps(&dev);
 
         return Ok((
             path.display().to_string(),
@@ -952,6 +1372,50 @@ pub fn decode_yuyv_mirrored_rgba(src: &[u8], width: usize, height: usize, dst: &
     true
 }
 
+pub fn mirror_downsample_2x_rgb_to_rgba(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    dst: &mut Vec<u8>,
+) -> Option<(usize, usize)> {
+    if w < 2 || h < 2 || rgb.len() < w * h * 3 {
+        return None;
+    }
+    let dw = w / 2;
+    let dh = h / 2;
+    dst.resize(dw * dh * 4, 255);
+    let stride = w * 3;
+
+    for dy in 0..dh {
+        let sy0 = dy * 2;
+        let row0 = sy0 * stride;
+        let row1 = (sy0 + 1) * stride;
+        let dst_row = dy * dw * 4;
+        for dx in 0..dw {
+            let sx0 = dx * 2;
+            let i00 = row0 + sx0 * 3;
+            let i10 = i00 + 3;
+            let i01 = row1 + sx0 * 3;
+            let i11 = i01 + 3;
+            let di = dst_row + (dw - 1 - dx) * 4;
+            dst[di] = ((rgb[i00] as u16 + rgb[i10] as u16 + rgb[i01] as u16 + rgb[i11] as u16) >> 2)
+                as u8;
+            dst[di + 1] = ((rgb[i00 + 1] as u16
+                + rgb[i10 + 1] as u16
+                + rgb[i01 + 1] as u16
+                + rgb[i11 + 1] as u16)
+                >> 2) as u8;
+            dst[di + 2] = ((rgb[i00 + 2] as u16
+                + rgb[i10 + 2] as u16
+                + rgb[i01 + 2] as u16
+                + rgb[i11 + 2] as u16)
+                >> 2) as u8;
+            dst[di + 3] = 255;
+        }
+    }
+    Some((dw, dh))
+}
+
 fn decode_mjpg_mirrored_rgba(
     src: &[u8],
     fallback_w: usize,
@@ -960,16 +1424,18 @@ fn decode_mjpg_mirrored_rgba(
 ) -> Option<(usize, usize)> {
     let mut decoder = JpegDecoder::new(Cursor::new(src));
     let rgb = decoder.decode().ok()?;
-    let (w, h) = decoder
-        .dimensions()
-        .unwrap_or((fallback_w, fallback_h));
+    let (w, h) = decoder.dimensions().unwrap_or((fallback_w, fallback_h));
     if w == 0 || h == 0 {
         return None;
     }
 
-    dst.resize(w * h * 4, 255);
     let channels = rgb.len() / (w * h);
     if channels == 3 {
+        // Downsample 1280x720 -> 640x360 via 2x2 box average to preserve 16:9 FOV at 4x lower copy cost.
+        if w >= 1280 && h >= 720 {
+            return mirror_downsample_2x_rgb_to_rgba(&rgb, w, h, dst);
+        }
+        dst.resize(w * h * 4, 255);
         for y in 0..h {
             let row_src = y * w * 3;
             let row_dst = y * w * 4;
@@ -984,6 +1450,7 @@ fn decode_mjpg_mirrored_rgba(
         }
         Some((w, h))
     } else if channels == 1 {
+        dst.resize(w * h * 4, 255);
         for y in 0..h {
             let row_src = y * w;
             let row_dst = y * w * 4;
@@ -1057,11 +1524,81 @@ fn decode_frame(
     }
 }
 
+fn onnx_inference_worker(
+    stop_flag: Arc<AtomicBool>,
+    ai_slot: Arc<SharedAiSlot>,
+    tx: Sender<WorkerEvent>,
+) {
+    let mut pipeline = match OnnxVisionPipeline::try_load(&model_directory()) {
+        Ok(pipe) => {
+            let _ = tx.send(WorkerEvent::OnnxReady {
+                onnx_hands: pipe.has_hands(),
+                onnx_face: pipe.has_face(),
+                onnx_note: None,
+            });
+            pipe
+        }
+        Err(note) => {
+            let _ = tx.send(WorkerEvent::OnnxReady {
+                onnx_hands: false,
+                onnx_face: false,
+                onnx_note: Some(note),
+            });
+            return;
+        }
+    };
+
+    if !pipeline.has_hands() && !pipeline.has_face() {
+        return;
+    }
+
+    let mut last_ai_tick = Instant::now();
+    let mut ema_ai_fps = 0.0f32;
+
+    while let Some(frame) = ai_slot.take_blocking(&stop_flag) {
+        let inferred = pipeline.infer(&frame.rgba, frame.width, frame.height);
+        let now = Instant::now();
+        let dt = (now - last_ai_tick).as_secs_f32().clamp(0.005, 0.5);
+        last_ai_tick = now;
+        let inst_fps = 1.0 / dt;
+        ema_ai_fps = if ema_ai_fps <= 0.1 {
+            inst_fps
+        } else {
+            ema_ai_fps * 0.80 + inst_fps * 0.20
+        };
+
+        let frame_aspect = frame.width as f32 / frame.height.max(1) as f32;
+        let landmarks = LandmarkFrame {
+            face: inferred.face,
+            head_offset: inferred.head_offset,
+            hands: inferred
+                .hands
+                .into_iter()
+                .map(|lm| HandSample::from_landmarks_with_aspect(lm, frame_aspect))
+                .collect(),
+        };
+
+        if tx
+            .send(WorkerEvent::AiResult {
+                landmarks,
+                dt_secs: dt,
+                ai_fps: ema_ai_fps,
+                frame_aspect,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
 fn v4l2_capture_worker(
     stop_flag: Arc<AtomicBool>,
     preview_upload_enabled: Arc<AtomicBool>,
-    latest_preview: Arc<Mutex<Option<PreviewFrame>>>,
+    latest_preview: Arc<Mutex<Option<Arc<PreviewFrame>>>>,
     preview_seq: Arc<AtomicU64>,
+    cam_fps_atomic: Arc<AtomicU32>,
+    frames_captured_atomic: Arc<AtomicU64>,
     tx: Sender<WorkerEvent>,
 ) {
     let (device_name, device, width, height, encoding) = match open_first_v4l2_camera() {
@@ -1071,14 +1608,6 @@ fn v4l2_capture_worker(
             return;
         }
     };
-
-    let mut onnx = match OnnxVisionPipeline::try_load(&model_directory()) {
-        Ok(pipe) => (Some(pipe), None),
-        Err(note) => (None, Some(note)),
-    };
-
-    let onnx_hands = onnx.0.as_ref().map(|p| p.has_hands()).unwrap_or(false);
-    let onnx_face = onnx.0.as_ref().map(|p| p.has_face()).unwrap_or(false);
 
     let stream = match device.stream::<In, Mmap>(ContentType::Video, 4) {
         Ok(s) => s,
@@ -1096,23 +1625,29 @@ fn v4l2_capture_worker(
             width,
             height,
             pixel_format: encoding.label().to_string(),
-            onnx_hands,
-            onnx_face,
-            onnx_note: onnx.1.take(),
         })
         .is_err()
     {
         return;
     }
 
+    let ai_slot = Arc::new(SharedAiSlot::new());
+    let onnx_stop = Arc::clone(&stop_flag);
+    let onnx_slot = Arc::clone(&ai_slot);
+    let onnx_tx = tx.clone();
+    let onnx_handle = thread::Builder::new()
+        .name("sherlock-onnx-worker".to_string())
+        .spawn(move || onnx_inference_worker(onnx_stop, onnx_slot, onnx_tx))
+        .ok();
+
     let mut frame_count: u64 = 0;
     let mut last_tick = Instant::now();
-    let mut ema_fps = 0.0f32;
-    let mut rgba_buf = Vec::with_capacity((width * height * 4) as usize);
+    let mut ema_cam_fps = 0.0f32;
 
     while !stop_flag.load(Ordering::Relaxed) {
         match stream.next() {
             Ok(buffer) => {
+                let mut rgba_buf = Vec::new();
                 let decoded_dims = {
                     let guard = buffer.lock();
                     decode_frame(
@@ -1133,55 +1668,48 @@ fn v4l2_capture_worker(
                 let dt = (now - last_tick).as_secs_f32().clamp(0.001, 0.25);
                 last_tick = now;
                 let inst_fps = 1.0 / dt;
-                ema_fps = if ema_fps <= 0.1 {
+                ema_cam_fps = if ema_cam_fps <= 0.1 {
                     inst_fps
                 } else {
-                    ema_fps * 0.85 + inst_fps * 0.15
+                    ema_cam_fps * 0.85 + inst_fps * 0.15
                 };
+                cam_fps_atomic.store(ema_cam_fps.to_bits(), Ordering::Relaxed);
+                frames_captured_atomic.store(frame_count, Ordering::Relaxed);
 
-                let mut landmarks = LandmarkFrame::default();
-                if let Some(pipeline) = onnx.0.as_mut() {
-                    let inferred = pipeline.infer(&rgba_buf, fw, fh);
-                    landmarks.face = inferred.face;
-                    landmarks.head_offset = inferred.head_offset;
-                    landmarks.hands = inferred
-                        .hands
-                        .into_iter()
-                        .map(HandSample::from_landmarks)
-                        .collect();
-                }
+                let frame = Arc::new(PreviewFrame {
+                    width: fw,
+                    height: fh,
+                    rgba: rgba_buf,
+                });
 
-                // Skip RGBA preview copy when preview panel is hidden or Pepper's Ghost is active.
+                // Publish live 30 FPS preview immediately without waiting for ONNX inference.
                 if preview_upload_enabled.load(Ordering::Relaxed) {
                     if let Ok(mut slot) = latest_preview.lock() {
-                        *slot = Some(PreviewFrame {
-                            width: fw,
-                            height: fh,
-                            rgba: rgba_buf.clone(),
-                        });
+                        *slot = Some(Arc::clone(&frame));
                         preview_seq.fetch_add(1, Ordering::Release);
                     }
                 }
 
-                if tx
-                    .send(WorkerEvent::Frame {
-                        landmarks,
-                        dt_secs: dt,
-                        vision_fps: ema_fps,
-                        frames_captured: frame_count,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+                // Hand latest frame to ONNX worker, overwriting any stale frame in O(1).
+                ai_slot.publish(frame);
             }
             Err(err) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                ai_slot.wake_all();
+                if let Some(h) = onnx_handle {
+                    let _ = h.join();
+                }
                 let _ = tx.send(WorkerEvent::Error(format!("V4L2 capture read error: {err}")));
                 return;
             }
         }
     }
 
+    stop_flag.store(true, Ordering::SeqCst);
+    ai_slot.wake_all();
+    if let Some(h) = onnx_handle {
+        let _ = h.join();
+    }
     let _ = tx.send(WorkerEvent::Stopped);
 }
 
@@ -1248,9 +1776,15 @@ fn execute_custom_gesture_command(
 fn poll_vision_worker(
     mut vision: ResMut<VisionState>,
     mut holo: ResMut<HoloState>,
+    mut omnicron: ResMut<OmnicronState>,
     mut watson: ResMut<WatsonState>,
     audio: Res<AudioState>,
 ) {
+    if vision.is_active() {
+        vision.cam_fps = f32::from_bits(vision.cam_fps_atomic.load(Ordering::Relaxed));
+        vision.frames_captured = vision.frames_captured_atomic.load(Ordering::Relaxed);
+    }
+
     let mut events = Vec::new();
     if let Some(rx_lock) = &vision.event_rx {
         if let Ok(rx) = rx_lock.lock() {
@@ -1267,35 +1801,60 @@ fn poll_vision_worker(
                 width,
                 height,
                 pixel_format,
-                onnx_hands,
-                onnx_face,
-                onnx_note,
             } => {
+                vision.frame_aspect = width as f32 / height.max(1) as f32;
                 vision.status = VisionStatus::ActiveV4l2 {
                     device: device.clone(),
                     width,
                     height,
                     pixel_format: pixel_format.clone(),
-                    onnx_hands,
-                    onnx_face,
+                    onnx_hands: false,
+                    onnx_face: false,
                 };
-                holo.camera_tracking_active = onnx_face || onnx_hands;
-                vision.detail = if onnx_hands && onnx_face {
-                    format!("V4L2 {device} ({width}x{height} {pixel_format}) + ONNX Hand/Face active.")
-                } else if let Some(note) = onnx_note {
-                    format!("V4L2 {device} ({width}x{height} {pixel_format}) live. {note} Mouse Fallback active.")
-                } else {
-                    format!("V4L2 {device} ({width}x{height} {pixel_format}) partial ONNX loaded.")
-                };
+                vision.detail = format!(
+                    "V4L2 {device} ({width}x{height} {pixel_format} 30 FPS) live. Loading ONNX worker..."
+                );
             }
-            WorkerEvent::Frame {
+            WorkerEvent::OnnxReady {
+                onnx_hands,
+                onnx_face,
+                onnx_note,
+            } => {
+                if let VisionStatus::ActiveV4l2 {
+                    device,
+                    width,
+                    height,
+                    pixel_format,
+                    onnx_hands: h_flag,
+                    onnx_face: f_flag,
+                } = &mut vision.status
+                {
+                    *h_flag = onnx_hands;
+                    *f_flag = onnx_face;
+                    holo.camera_tracking_active = onnx_face || onnx_hands;
+                    vision.detail = if onnx_hands && onnx_face {
+                        format!(
+                            "V4L2 {device} ({width}x{height} {pixel_format} 30 FPS) + Async ONNX Hand/Face active."
+                        )
+                    } else if let Some(note) = onnx_note {
+                        format!(
+                            "V4L2 {device} ({width}x{height} {pixel_format}) live. {note} Mouse Fallback active."
+                        )
+                    } else {
+                        format!(
+                            "V4L2 {device} ({width}x{height} {pixel_format}) partial ONNX loaded."
+                        )
+                    };
+                }
+            }
+            WorkerEvent::AiResult {
                 landmarks,
                 dt_secs,
-                vision_fps,
-                frames_captured,
+                ai_fps,
+                frame_aspect,
             } => {
-                vision.frames_captured = frames_captured;
-                vision.vision_fps = vision_fps;
+                vision.ai_fps = ai_fps;
+                vision.frame_aspect = frame_aspect;
                 vision.face_overlay = landmarks.face;
 
                 if let Some(mut rec) = vision.recorder.take() {
@@ -1307,6 +1866,8 @@ fn poll_vision_worker(
                             landmarks: h.landmarks,
                             pinched: false,
                             pinch_centroid: (h.thumb_tip + h.index_tip) * 0.5,
+                            is_fist: false,
+                            palm_center: h.palm_center,
                         })
                         .collect();
                     vision.span_overlay = None;
@@ -1315,6 +1876,8 @@ fn poll_vision_worker(
                     if let Some(primary) = landmarks.hands.first() {
                         if let Some(norm) = normalize_hand_landmarks(&primary.landmarks) {
                             rec.samples.push(norm);
+                            rec.angle_samples
+                                .push(compute_finger_joint_angles(&primary.landmarks, frame_aspect));
                         }
                     }
 
@@ -1327,6 +1890,7 @@ fn poll_vision_worker(
                                     name: rec.name.clone(),
                                     command: rec.command,
                                     vector: avg.to_vec(),
+                                    finger_angles: average_finger_angles(&rec.angle_samples),
                                 };
                                 let lower_name = rec.name.to_lowercase();
                                 if let Some(existing) = vision
@@ -1371,26 +1935,74 @@ fn poll_vision_worker(
                 }
 
                 let current_explode = holo.target_explode;
+                let current_zoom = holo.target_zoom;
                 let smoothing = vision.gesture_smoothing;
-                let delta = vision
-                    .processor
-                    .update(&landmarks, dt_secs, current_explode, smoothing);
+                let has_hologram_cards = !omnicron.cards.is_empty();
+
+                let delta = if vision.spatial_control_enabled {
+                    vision.processor.update(
+                        &landmarks,
+                        dt_secs,
+                        current_explode,
+                        current_zoom,
+                        smoothing,
+                        has_hologram_cards,
+                    )
+                } else {
+                    // Keep head parallax active while bypassing all dynamic hand spatial controls.
+                    let head_only = LandmarkFrame {
+                        head_offset: landmarks.head_offset,
+                        face: landmarks.face,
+                        hands: Vec::new(),
+                    };
+                    let mut d = vision.processor.update(
+                        &head_only,
+                        dt_secs,
+                        current_explode,
+                        current_zoom,
+                        smoothing,
+                        false,
+                    );
+                    d.hands_overlay = landmarks
+                        .hands
+                        .iter()
+                        .take(2)
+                        .map(|h| HandOverlay {
+                            landmarks: h.landmarks,
+                            pinched: false,
+                            pinch_centroid: (h.thumb_tip + h.index_tip) * 0.5,
+                            is_fist: false,
+                            palm_center: h.palm_center,
+                        })
+                        .collect();
+                    d.gesture = Some(ActiveGesture::None);
+                    d
+                };
 
                 vision.hands_overlay = delta.hands_overlay;
                 vision.span_overlay = delta.span_overlay;
 
-                let is_pinching = matches!(
-                    delta.gesture,
-                    Some(ActiveGesture::OrbitPinch | ActiveGesture::ExplodeDualPinch)
-                );
+                let dynamic_active = vision.spatial_control_enabled
+                    && (delta
+                        .gesture
+                        .map(|g| g.blocks_custom_matcher())
+                        .unwrap_or(false)
+                        || delta.swipe.is_some());
 
-                let custom_match = if !is_pinching && !vision.custom_gestures.is_empty() {
+                let custom_match = if !dynamic_active {
                     if let Some(primary) = landmarks.hands.first() {
                         if let Some(norm) = normalize_hand_landmarks(&primary.landmarks) {
+                            let live_angles =
+                                compute_finger_joint_angles(&primary.landmarks, frame_aspect);
+                            let wrist = Vec2::from_array(primary.landmarks[0]);
                             let gestures_snapshot = vision.custom_gestures.clone();
-                            vision
-                                .custom_matcher
-                                .update(&norm, &gestures_snapshot, dt_secs)
+                            vision.custom_matcher.update(
+                                &norm,
+                                &live_angles,
+                                wrist,
+                                &gestures_snapshot,
+                                dt_secs,
+                            )
                         } else {
                             vision.custom_matcher.reset();
                             CustomMatchOutput::default()
@@ -1407,25 +2019,44 @@ fn poll_vision_worker(
                 vision.custom_gesture_label = custom_match.active_name.clone();
                 vision.custom_gesture_progress = custom_match.progress;
                 vision.custom_gesture_score = custom_match.score;
-
-                if custom_match.active_name.is_some() {
-                    vision.processor.reset_open_palm();
-                }
+                vision.closest_gesture_name = custom_match.closest_name;
+                vision.precision_pct = custom_match.precision_pct;
+                vision.stability_pct = custom_match.stability_pct;
+                vision.deviation_hint = custom_match.deviation_hint;
 
                 if let Some(head) = delta.head_offset {
                     holo.camera_tracking_active = true;
                     holo.set_head_offset(head);
                 }
-                if let Some(rot) = delta.rotate_delta {
-                    let mirror_sign = if holo.optics_mode == OpticsMode::PeppersGhost {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    holo.rotate_by(rot.x * mirror_sign, rot.y);
-                }
-                if let Some(explode) = delta.explode_target {
-                    holo.set_explode(explode);
+
+                if vision.spatial_control_enabled {
+                    if let Some(rot) = delta.rotate_delta {
+                        let mirror_sign = if holo.optics_mode == OpticsMode::PeppersGhost {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        holo.rotate_by(rot.x * mirror_sign, rot.y);
+                    }
+                    if let Some(zoom) = delta.zoom_target {
+                        holo.set_zoom(zoom);
+                    }
+                    if let Some(explode) = delta.explode_target {
+                        holo.set_explode(explode);
+                    }
+                    if let Some(swipe) = delta.swipe {
+                        let (tag, msg) = match swipe {
+                            SwipeDirection::Left => {
+                                ("SPATIAL:SWIPE NEXT", omnicron.focus_next_card())
+                            }
+                            SwipeDirection::Right => {
+                                ("SPATIAL:SWIPE PREV", omnicron.focus_prev_card())
+                            }
+                        };
+                        if let Some(notice) = msg {
+                            watson.push_log(tag, notice, LogTone::Tool);
+                        }
+                    }
                 }
 
                 if let Some(triggered) = custom_match.triggered {
@@ -1437,21 +2068,11 @@ fn poll_vision_worker(
                         LogTone::Tool,
                     );
                     audio.speak(&reply);
-                } else if delta.reset_triggered && custom_match.active_name.is_none() {
-                    holo.reset_pose();
-                    let reply = "รีเซ็ตมุมมองกลับค่าเริ่มต้นแล้วครับ";
-                    watson.push_log("VISION", reply, LogTone::Tool);
-                    audio.speak(reply);
                 }
 
                 if let Some(gesture) = delta.gesture {
                     vision.gesture = gesture;
                 }
-                vision.open_palm_progress = if custom_match.active_name.is_some() {
-                    0.0
-                } else {
-                    delta.open_palm_progress
-                };
             }
             WorkerEvent::Error(reason) => {
                 vision.stop_flag = None;
@@ -1462,8 +2083,13 @@ fn poll_vision_worker(
                 vision.recording_progress = 0.0;
                 vision.custom_matcher.reset();
                 vision.custom_gesture_label = None;
+                vision.closest_gesture_name = None;
+                vision.precision_pct = 0.0;
+                vision.stability_pct = 0.0;
+                vision.deviation_hint = None;
                 holo.camera_tracking_active = false;
-                vision.vision_fps = 0.0;
+                vision.cam_fps = 0.0;
+                vision.ai_fps = 0.0;
                 vision.hands_overlay.clear();
                 vision.face_overlay = None;
                 vision.span_overlay = None;
@@ -1476,6 +2102,12 @@ fn poll_vision_worker(
                 vision.recording_progress = 0.0;
                 vision.custom_matcher.reset();
                 vision.custom_gesture_label = None;
+                vision.closest_gesture_name = None;
+                vision.precision_pct = 0.0;
+                vision.stability_pct = 0.0;
+                vision.deviation_hint = None;
+                vision.cam_fps = 0.0;
+                vision.ai_fps = 0.0;
                 holo.camera_tracking_active = false;
                 vision.status = VisionStatus::Off;
             }
@@ -1487,7 +2119,7 @@ fn poll_vision_worker(
 mod tests {
     use super::*;
 
-    fn hand(dist: f32, center: Vec2, open_palm: bool) -> HandSample {
+    fn hand(dist: f32, center: Vec2, palm_scale: f32, is_fist: bool) -> HandSample {
         let mut landmarks = [[center.x, center.y]; 21];
         let thumb = center - Vec2::new(dist * 0.5, 0.0);
         let index = center + Vec2::new(dist * 0.5, 0.0);
@@ -1495,10 +2127,39 @@ mod tests {
         landmarks[8] = [index.x, index.y];
         HandSample {
             landmarks,
+            wrist: center,
+            palm_center: center,
+            swipe_anchor: center,
+            palm_scale,
             thumb_tip: thumb,
             index_tip: index,
-            open_palm,
+            is_fist,
+            fist_hold: is_fist,
+            is_upright: !is_fist,
         }
+    }
+
+    fn upright_slap_hand(cx: f32, cy: f32, sideways: bool) -> HandSample {
+        let mut lm = [[cx, cy + 0.18]; 21];
+        // Anatomically proportioned thumb (~55% finger height, ending near index PIP).
+        let thumb_scale_x = if sideways { 0.45 } else { 1.0 };
+        lm[1] = [cx - 0.03 * thumb_scale_x, cy + 0.13];
+        lm[2] = [cx - 0.055 * thumb_scale_x, cy + 0.08];
+        lm[3] = [cx - 0.075 * thumb_scale_x, cy + 0.03];
+        lm[4] = [cx - 0.09 * thumb_scale_x, cy - 0.02];
+
+        let x_offsets = if sideways {
+            [-0.007, 0.0, 0.006, 0.012]
+        } else {
+            [-0.035, 0.0, 0.035, 0.07]
+        };
+        for (fi, &xo) in x_offsets.iter().enumerate() {
+            let base = 5 + fi * 4;
+            for j in 0..4 {
+                lm[base + j] = [cx + xo, cy + 0.04 - j as f32 * 0.075];
+            }
+        }
+        HandSample::from_landmarks_with_aspect(lm, 16.0 / 9.0)
     }
 
     #[test]
@@ -1509,11 +2170,13 @@ mod tests {
             &LandmarkFrame {
                 head_offset: None,
                 face: None,
-                hands: vec![hand(0.05, Vec2::new(0.5, 0.5), false)],
+                hands: vec![hand(0.05, Vec2::new(0.5, 0.5), 0.16, false)],
             },
             0.016,
             0.0,
+            1.0,
             0.35,
+            false,
         );
         assert_eq!(r0.gesture, Some(ActiveGesture::None));
 
@@ -1521,38 +2184,108 @@ mod tests {
             &LandmarkFrame {
                 head_offset: None,
                 face: None,
-                hands: vec![hand(0.035, Vec2::new(0.5, 0.5), false)],
+                hands: vec![hand(0.035, Vec2::new(0.5, 0.5), 0.16, false)],
             },
             0.016,
             0.0,
+            1.0,
             0.35,
+            false,
         );
-        assert_eq!(r1.gesture, Some(ActiveGesture::OrbitPinch));
+        assert_eq!(r1.gesture, Some(ActiveGesture::PinchZoom));
 
         let r2 = proc.update(
             &LandmarkFrame {
                 head_offset: None,
                 face: None,
-                hands: vec![hand(0.055, Vec2::new(0.54, 0.5), false)],
+                hands: vec![hand(0.055, Vec2::new(0.5, 0.5), 0.24, false)],
             },
             0.016,
             0.0,
-            0.35,
+            1.0,
+            0.50,
+            false,
         );
-        assert_eq!(r2.gesture, Some(ActiveGesture::OrbitPinch));
-        assert!(r2.rotate_delta.expect("expected orbit delta").x > 0.0);
+        assert_eq!(r2.gesture, Some(ActiveGesture::PinchZoom));
+        assert!(r2.zoom_target.expect("expected pinch zoom target") > 1.0);
 
         let r3 = proc.update(
             &LandmarkFrame {
                 head_offset: None,
                 face: None,
-                hands: vec![hand(0.065, Vec2::new(0.54, 0.5), false)],
+                hands: vec![hand(0.065, Vec2::new(0.5, 0.5), 0.24, false)],
             },
             0.016,
             0.0,
+            1.0,
             0.35,
+            false,
         );
         assert_eq!(r3.gesture, Some(ActiveGesture::None));
+    }
+
+    #[test]
+    fn pinch_to_zoom_scales_target_zoom_smoothly_with_deadzone_and_clamps() {
+        let mut proc = GestureProcessor::default();
+        let baseline = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![hand(0.02, Vec2::new(0.5, 0.5), 0.16, false)],
+        };
+        let r0 = proc.update(&baseline, 0.016, 0.0, 1.0, 0.50, false);
+        assert_eq!(r0.gesture, Some(ActiveGesture::PinchZoom));
+        assert!(r0.zoom_target.is_none());
+
+        // Tiny palm-scale jitter within PINCH_ZOOM_DEADZONE yields no zoom drift.
+        let jitter = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![hand(0.02, Vec2::new(0.5, 0.5), 0.163, false)],
+        };
+        let r_jit = proc.update(&jitter, 0.016, 0.0, 1.0, 0.50, false);
+        assert_eq!(r_jit.gesture, Some(ActiveGesture::PinchZoom));
+        assert!(r_jit.zoom_target.is_none());
+
+        // Push hand closer to camera -> smoothly zooms in and clamps at ZOOM_MAX.
+        let closer = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![hand(0.02, Vec2::new(0.5, 0.5), 0.26, false)],
+        };
+        let r_in = proc.update(&closer, 0.016, 0.0, 1.0, 0.50, false);
+        let z_in = r_in.zoom_target.expect("expected zoom-in target");
+        assert!(z_in > 1.2 && z_in <= ZOOM_MAX);
+
+        let very_close = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![hand(0.02, Vec2::new(0.5, 0.5), 0.65, false)],
+        };
+        let r_max = proc.update(&very_close, 0.016, 0.0, 1.0, 0.85, false);
+        assert!((r_max.zoom_target.expect("clamped zoom max") - ZOOM_MAX).abs() < 1e-4);
+
+        // Pull hand far away -> zooms out and clamps at ZOOM_MIN.
+        let very_far = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![hand(0.02, Vec2::new(0.5, 0.5), 0.05, false)],
+        };
+        let mut z_out = 1.0;
+        for _ in 0..8 {
+            if let Some(z) = proc.update(&very_far, 0.016, 0.0, 1.0, 0.70, false).zoom_target {
+                z_out = z;
+            }
+        }
+        assert!(z_out < 0.7 && z_out >= ZOOM_MIN);
+
+        // Releasing pinch immediately returns IDLE so CustomGestureMatcher has control.
+        let released = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![hand(0.12, Vec2::new(0.5, 0.5), 0.16, false)],
+        };
+        let r_idle = proc.update(&released, 0.016, 0.0, z_out, 0.50, false);
+        assert_eq!(r_idle.gesture, Some(ActiveGesture::None));
     }
 
     #[test]
@@ -1562,11 +2295,11 @@ mod tests {
             head_offset: None,
             face: None,
             hands: vec![
-                hand(0.02, Vec2::new(0.4, 0.5), false),
-                hand(0.02, Vec2::new(0.6, 0.5), false),
+                hand(0.02, Vec2::new(0.4, 0.5), 0.16, false),
+                hand(0.02, Vec2::new(0.6, 0.5), 0.16, false),
             ],
         };
-        let r0 = proc.update(&baseline, 0.016, 0.0, 0.30);
+        let r0 = proc.update(&baseline, 0.016, 0.0, 1.0, 0.30, false);
         assert_eq!(r0.gesture, Some(ActiveGesture::ExplodeDualPinch));
         assert!(r0.span_overlay.is_some());
 
@@ -1574,32 +2307,212 @@ mod tests {
             head_offset: None,
             face: None,
             hands: vec![
-                hand(0.02, Vec2::new(0.25, 0.5), false),
-                hand(0.02, Vec2::new(0.75, 0.5), false),
+                hand(0.02, Vec2::new(0.25, 0.5), 0.16, false),
+                hand(0.02, Vec2::new(0.75, 0.5), 0.16, false),
             ],
         };
-        let r1 = proc.update(&pulled_apart, 0.016, 0.0, 0.30);
+        let r1 = proc.update(&pulled_apart, 0.016, 0.0, 1.0, 0.30, false);
         let explode = r1.explode_target.expect("expected explode target");
         assert!(explode > 0.15 && explode <= 1.0);
     }
 
     #[test]
-    fn open_palm_held_one_second_triggers_reset() {
+    fn fist_orbit_drags_wrist_smoothly_with_deadzone_and_releases_to_idle() {
         let mut proc = GestureProcessor::default();
-        let frame = LandmarkFrame {
+        // Tight fist has small thumb-index distance (0.02), yet must choose FistOrbit over PinchZoom.
+        let start = LandmarkFrame {
             head_offset: None,
             face: None,
-            hands: vec![hand(0.15, Vec2::new(0.5, 0.5), true)],
+            hands: vec![hand(0.02, Vec2::new(0.50, 0.50), 0.16, true)],
         };
+        let r0 = proc.update(&start, 0.016, 0.0, 1.0, 0.30, false);
+        assert_eq!(r0.gesture, Some(ActiveGesture::FistOrbit));
+        assert!(r0.rotate_delta.is_none());
+        assert!(r0.zoom_target.is_none());
 
-        let mid = proc.update(&frame, 0.5, 0.8, 0.30);
-        assert_eq!(mid.gesture, Some(ActiveGesture::OpenPalmHold));
-        assert!(!mid.reset_triggered);
-        assert!((mid.open_palm_progress - 0.5).abs() < 1e-4);
+        // Micro-tremor inside FIST_ORBIT_DEADZONE produces zero rotation drift.
+        let tremor = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![hand(0.02, Vec2::new(0.502, 0.501), 0.16, true)],
+        };
+        let r_jit = proc.update(&tremor, 0.016, 0.0, 1.0, 0.30, false);
+        assert_eq!(r_jit.gesture, Some(ActiveGesture::FistOrbit));
+        assert!(r_jit.rotate_delta.is_none());
 
-        let done = proc.update(&frame, 0.55, 0.8, 0.30);
-        assert_eq!(done.gesture, Some(ActiveGesture::ResetTriggered));
-        assert!(done.reset_triggered);
+        // Deliberate wrist drag emits smooth horizontal + vertical orbit delta.
+        let drag = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![hand(0.02, Vec2::new(0.58, 0.44), 0.16, true)],
+        };
+        let r_drag = proc.update(&drag, 0.016, 0.0, 1.0, 0.30, false);
+        let rot = r_drag.rotate_delta.expect("expected fist orbit delta");
+        assert!(rot.x > 0.0);
+        assert!(rot.y < 0.0);
+
+        // Opening the fist immediately returns to IDLE (no sticky state fighting CustomGestureMatcher).
+        let open = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![hand(0.14, Vec2::new(0.58, 0.44), 0.16, false)],
+        };
+        let r_open = proc.update(&open, 0.016, 0.0, 1.0, 0.30, false);
+        assert_eq!(r_open.gesture, Some(ActiveGesture::None));
+        assert!(r_open.rotate_delta.is_none());
+    }
+
+    #[test]
+    fn swipe_left_and_right_trigger_on_velocity_and_respect_cooldown() {
+        let mut proc = GestureProcessor::default();
+
+        // Fast horizontal flick when no hologram cards exist must NOT fire swipe.
+        for x in [0.70f32, 0.58, 0.44] {
+            let f = LandmarkFrame {
+                head_offset: None,
+                face: None,
+                hands: vec![upright_slap_hand(x, 0.55, false)],
+            };
+            let res = proc.update(&f, 0.04, 0.0, 1.0, 0.30, false);
+            assert!(res.swipe.is_none());
+        }
+
+        // Fast vertical lift when hologram cards ARE active must NOT fire horizontal swipe.
+        for y in [0.72f32, 0.55, 0.38] {
+            let f = LandmarkFrame {
+                head_offset: None,
+                face: None,
+                hands: vec![upright_slap_hand(0.50, y, false)],
+            };
+            let res = proc.update(&f, 0.04, 0.0, 1.0, 0.30, true);
+            assert!(res.swipe.is_none());
+        }
+
+        // Clear trail past the 150ms dropout window, then slow rightward wind-up (< 0.45/s) + fast Swipe Left.
+        let _ = proc.update(&LandmarkFrame::default(), 0.20, 0.0, 1.0, 0.30, true);
+        for x in [0.58f32, 0.63, 0.68] {
+            let f = LandmarkFrame {
+                head_offset: None,
+                face: None,
+                hands: vec![upright_slap_hand(x, 0.55, true)],
+            };
+            let res = proc.update(&f, 0.20, 0.0, 1.0, 0.30, true);
+            assert!(res.swipe.is_none(), "slow wind-up must not misfire swipe");
+        }
+
+        let mut triggered_left = false;
+        for x in [0.60f32, 0.52] {
+            let f = LandmarkFrame {
+                head_offset: None,
+                face: None,
+                hands: vec![upright_slap_hand(x, 0.55, true)],
+            };
+            let res = proc.update(&f, 0.04, 0.0, 1.0, 0.30, true);
+            if res.swipe == Some(SwipeDirection::Left) {
+                assert_eq!(res.gesture, Some(ActiveGesture::SwipeNext));
+                triggered_left = true;
+            }
+        }
+        assert!(triggered_left, "expected Vertical-Hand Swipe Left -> SwipeNext");
+
+        // Immediate pull-back motion inside the 0.7s cooldown must be blocked and must not buffer a reverse swipe.
+        for x in [0.42f32, 0.56, 0.70] {
+            let f = LandmarkFrame {
+                head_offset: None,
+                face: None,
+                hands: vec![upright_slap_hand(x, 0.55, true)],
+            };
+            let res = proc.update(&f, 0.05, 0.0, 1.0, 0.30, true);
+            assert!(
+                res.swipe.is_none(),
+                "return motion inside 0.7s cooldown must be suppressed"
+            );
+        }
+
+        // Advance time beyond 0.7s cooldown, then Swipe Right (left-to-right) -> SwipePrev.
+        let idle = LandmarkFrame::default();
+        let _ = proc.update(&idle, SWIPE_COOLDOWN_SECS + 0.1, 0.0, 1.0, 0.30, true);
+
+        let mut triggered_right = false;
+        for x in [0.38f32, 0.46, 0.54] {
+            let f = LandmarkFrame {
+                head_offset: None,
+                face: None,
+                hands: vec![upright_slap_hand(x, 0.55, true)],
+            };
+            let res = proc.update(&f, 0.04, 0.0, 1.0, 0.30, true);
+            if res.swipe == Some(SwipeDirection::Right) {
+                assert_eq!(res.gesture, Some(ActiveGesture::SwipePrev));
+                triggered_right = true;
+            }
+        }
+        assert!(
+            triggered_right,
+            "expected Vertical-Hand Swipe Right -> SwipePrev after cooldown"
+        );
+    }
+
+    #[test]
+    fn vertical_slap_swipe_survives_motion_blur_dropout_and_rejects_non_upright() {
+        let mut proc = GestureProcessor::default();
+
+        // Non-upright hand (e.g. downward resting hand) swiping horizontally must NOT fire.
+        for x in [0.72f32, 0.58, 0.44] {
+            let mut non_upright = hand(0.14, Vec2::new(x, 0.55), 0.16, false);
+            non_upright.is_upright = false;
+            let f = LandmarkFrame {
+                head_offset: None,
+                face: None,
+                hands: vec![non_upright],
+            };
+            let res = proc.update(&f, 0.04, 0.0, 1.0, 0.30, true);
+            assert!(res.swipe.is_none(), "non-upright hand must not trigger swipe");
+        }
+
+        // Start a sideways vertical-hand slap at x = 0.64.
+        let start = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![upright_slap_hand(0.64, 0.55, true)],
+        };
+        assert!(proc.update(&start, 0.035, 0.0, 1.0, 0.30, true).swipe.is_none());
+
+        // Simulate 2 blurred frames where ONNX loses the hand (2 * 45ms = 90ms <= 150ms tolerance).
+        let empty = LandmarkFrame::default();
+        assert!(proc.update(&empty, 0.045, 0.0, 1.0, 0.30, true).swipe.is_none());
+        assert!(proc.update(&empty, 0.045, 0.0, 1.0, 0.30, true).swipe.is_none());
+
+        // Hand reappears post-slap at x = 0.48 (dx = -0.16 over ~125ms -> vx = -1.28/s): MUST bridge blur and trigger!
+        let end = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![upright_slap_hand(0.48, 0.55, true)],
+        };
+        let bridged = proc.update(&end, 0.035, 0.0, 1.0, 0.30, true);
+        assert_eq!(bridged.swipe, Some(SwipeDirection::Left));
+        assert_eq!(bridged.gesture, Some(ActiveGesture::SwipeNext));
+
+        // Clear cooldown, then verify a long dropout (> 150ms) DOES flush the trail so stale points never fire.
+        let _ = proc.update(&empty, SWIPE_COOLDOWN_SECS + 0.1, 0.0, 1.0, 0.30, true);
+        let pre_drop = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![upright_slap_hand(0.70, 0.55, false)],
+        };
+        let _ = proc.update(&pre_drop, 0.04, 0.0, 1.0, 0.30, true);
+        // 200ms dropout > 150ms tolerance flushes swipe_trail.
+        let _ = proc.update(&empty, 0.10, 0.0, 1.0, 0.30, true);
+        let _ = proc.update(&empty, 0.10, 0.0, 1.0, 0.30, true);
+        let after_long_drop = LandmarkFrame {
+            head_offset: None,
+            face: None,
+            hands: vec![upright_slap_hand(0.45, 0.55, false)],
+        };
+        let stale = proc.update(&after_long_drop, 0.04, 0.0, 1.0, 0.30, true);
+        assert!(
+            stale.swipe.is_none(),
+            "dropout > 150ms must clear stale swipe_trail"
+        );
     }
 
     #[test]
@@ -1611,10 +2524,10 @@ mod tests {
             face: None,
             hands: Vec::new(),
         };
-        let _ = proc.update(&f, 0.016, 0.0, 0.5);
+        let _ = proc.update(&f, 0.016, 0.0, 1.0, 0.5, false);
         proc.recenter_head();
 
-        let after = proc.update(&f, 0.016, 0.0, 0.5);
+        let after = proc.update(&f, 0.016, 0.0, 1.0, 0.5, false);
         let centered = after.head_offset.expect("expected centered head offset");
         assert!(centered.length() < 1e-5);
     }
@@ -1631,72 +2544,6 @@ mod tests {
         assert!(dst[4] > 240);
         assert_eq!(dst[3], 255);
         assert_eq!(dst[7], 255);
-    }
-
-    #[test]
-    fn open_palm_reset_fires_once_until_hand_closes_or_drops() {
-        let mut proc = GestureProcessor::default();
-        let open_frame = LandmarkFrame {
-            head_offset: None,
-            face: None,
-            hands: vec![hand(0.15, Vec2::new(0.5, 0.5), true)],
-        };
-        let closed_frame = LandmarkFrame {
-            head_offset: None,
-            face: None,
-            hands: vec![hand(0.15, Vec2::new(0.5, 0.5), false)],
-        };
-
-        // Hold open palm for 5 seconds continuously: must trigger reset exactly once.
-        let mut triggers = 0;
-        for _ in 0..50 {
-            let res = proc.update(&open_frame, 0.1, 0.5, 0.30);
-            if res.reset_triggered {
-                triggers += 1;
-            }
-        }
-        assert_eq!(triggers, 1);
-
-        // Closing the hand disarms the latch so a subsequent 1s open palm triggers once more.
-        let _ = proc.update(&closed_frame, 0.1, 0.5, 0.30);
-        let mut second_triggers = 0;
-        for _ in 0..15 {
-            let res = proc.update(&open_frame, 0.1, 0.5, 0.30);
-            if res.reset_triggered {
-                second_triggers += 1;
-            }
-        }
-        assert_eq!(second_triggers, 1);
-    }
-
-    #[test]
-    fn pinch_deadzone_suppresses_micro_jitter_and_passes_deliberate_drag() {
-        let mut proc = GestureProcessor::default();
-        let start = LandmarkFrame {
-            head_offset: None,
-            face: None,
-            hands: vec![hand(0.02, Vec2::new(0.5, 0.5), false)],
-        };
-        let _ = proc.update(&start, 0.016, 0.0, 0.30);
-
-        // Tiny tremor well within PINCH_DEADZONE produces zero rotation drift.
-        let tremor = LandmarkFrame {
-            head_offset: None,
-            face: None,
-            hands: vec![hand(0.02, Vec2::new(0.502, 0.501), false)],
-        };
-        let jitter_res = proc.update(&tremor, 0.016, 0.0, 0.30);
-        assert_eq!(jitter_res.gesture, Some(ActiveGesture::OrbitPinch));
-        assert!(jitter_res.rotate_delta.is_none());
-
-        // Deliberate drag exceeds PINCH_DEADZONE and outputs smooth rotation delta.
-        let drag = LandmarkFrame {
-            head_offset: None,
-            face: None,
-            hands: vec![hand(0.02, Vec2::new(0.56, 0.5), false)],
-        };
-        let drag_res = proc.update(&drag, 0.016, 0.0, 0.30);
-        assert!(drag_res.rotate_delta.expect("expected orbit delta").x > 0.0);
     }
 
     fn synthetic_hand_pose(spread: f32) -> [[f32; 2]; 21] {
@@ -1736,28 +2583,47 @@ mod tests {
 
     #[test]
     fn matches_custom_gesture_via_cosine_similarity_with_hold_and_oneshot_latch() {
-        let peace_vec =
-            normalize_hand_landmarks(&synthetic_hand_pose(1.6)).expect("peace pose vector");
+        let peace_lm = synthetic_hand_pose(1.6);
+        let peace_vec = normalize_hand_landmarks(&peace_lm).expect("peace pose vector");
+        let peace_angles = compute_finger_joint_angles(&peace_lm, 16.0 / 9.0);
+        let wrist = Vec2::from_array(peace_lm[0]);
+
         let mut opposite_lm = synthetic_hand_pose(0.2);
         // Curl fingers downward to create a distinct non-matching hand vector.
         for i in [4, 8, 12, 16, 20] {
             opposite_lm[i][1] = 0.95;
         }
         let fist_vec = normalize_hand_landmarks(&opposite_lm).expect("fist pose vector");
-        assert!(cosine_similarity(&peace_vec, &fist_vec) < CUSTOM_GESTURE_SIMILARITY_THRESHOLD);
+        let fist_angles = compute_finger_joint_angles(&opposite_lm, 16.0 / 9.0);
+        assert!(cosine_similarity(&peace_vec, &fist_vec) < 0.92);
 
         let saved = vec![CustomGesture {
             name: "Peace".to_string(),
             command: GestureCommand::Explode,
             vector: peace_vec.to_vec(),
+            finger_angles: Some(peace_angles),
         }];
 
         let mut matcher = CustomGestureMatcher::default();
+        // Fast sweeping hand across screen must not trigger even with identical finger pose.
+        for step in 0..8 {
+            let moving_wrist = Vec2::new(0.15 + step as f32 * 0.10, 0.80);
+            let out = matcher.update(&peace_vec, &peace_angles, moving_wrist, &saved, 0.1);
+            assert!(out.triggered.is_none());
+            assert_eq!(out.closest_name.as_deref(), Some("Peace"));
+        }
+
+        matcher.reset();
         let mut fires = 0;
-        for step in 0..15 {
-            let out = matcher.update(&peace_vec, &saved, 0.1);
-            assert_eq!(out.active_name.as_deref(), Some("Peace"));
-            if step < 5 {
+        for step in 0..16 {
+            let out = matcher.update(&peace_vec, &peace_angles, wrist, &saved, 0.1);
+            assert_eq!(out.closest_name.as_deref(), Some("Peace"));
+            if step >= 1 {
+                assert_eq!(out.active_name.as_deref(), Some("Peace"));
+                assert!(out.precision_pct >= PRECISION_TRIGGER_THRESHOLD);
+                assert!(out.stability_pct >= STABILITY_TRIGGER_THRESHOLD);
+            }
+            if step < 6 {
                 assert!(out.triggered.is_none());
             }
             if let Some(g) = out.triggered {
@@ -1765,16 +2631,21 @@ mod tests {
                 fires += 1;
             }
         }
-        // Holding continuously for 1.5s must fire exactly once due to one-shot latch.
+        // Holding continuously for 1.6s must fire exactly once due to one-shot latch.
         assert_eq!(fires, 1);
 
-        // Changing to a non-matching hand disarms the latch cleanly.
-        let cleared = matcher.update(&fist_vec, &saved, 0.1);
+        // Changing to a non-matching hand disarms the latch cleanly and emits a deviation hint.
+        let cleared = matcher.update(&fist_vec, &fist_angles, wrist, &saved, 0.1);
         assert!(cleared.active_name.is_none());
+        assert!(cleared.deviation_hint.is_some());
 
         let mut second_fires = 0;
-        for _ in 0..8 {
-            if matcher.update(&peace_vec, &saved, 0.1).triggered.is_some() {
+        for _ in 0..12 {
+            if matcher
+                .update(&peace_vec, &peace_angles, wrist, &saved, 0.1)
+                .triggered
+                .is_some()
+            {
                 second_fires += 1;
             }
         }
@@ -1788,11 +2659,14 @@ mod tests {
             std::process::id()
         ));
         let path = dir.join("gestures.json");
-        let vec42 = normalize_hand_landmarks(&synthetic_hand_pose(1.2)).expect("pose");
+        let lm = synthetic_hand_pose(1.2);
+        let vec42 = normalize_hand_landmarks(&lm).expect("pose");
+        let angles = compute_finger_joint_angles(&lm, 16.0 / 9.0);
         let list = vec![CustomGesture {
             name: "Victory".to_string(),
             command: GestureCommand::ModePeppersGhost,
             vector: vec42.to_vec(),
+            finger_angles: Some(angles),
         }];
 
         save_custom_gestures(&path, &list).expect("save gestures.json");
@@ -1801,7 +2675,76 @@ mod tests {
         assert_eq!(loaded[0].name, "Victory");
         assert_eq!(loaded[0].command, GestureCommand::ModePeppersGhost);
         assert_eq!(loaded[0].vector.len(), 42);
+        assert!(loaded[0].finger_angles.is_some());
+
+        // Legacy entry without finger_angles must still derive valid 5-finger angles.
+        let legacy = CustomGesture {
+            name: "Legacy".to_string(),
+            command: GestureCommand::Reset,
+            vector: vec42.to_vec(),
+            finger_angles: None,
+        };
+        assert!(legacy.effective_finger_angles().is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downsamples_and_mirrors_16_9_rgb_2x() {
+        // 4x2 RGB image: left 2x2 block is red (200,0,0), right 2x2 block is emerald (0,180,120).
+        let mut rgb = vec![0u8; 4 * 2 * 3];
+        for y in 0..2 {
+            for x in 0..4 {
+                let i = (y * 4 + x) * 3;
+                if x < 2 {
+                    rgb[i] = 200;
+                } else {
+                    rgb[i + 1] = 180;
+                    rgb[i + 2] = 120;
+                }
+            }
+        }
+        let mut dst = Vec::new();
+        let (dw, dh) = mirror_downsample_2x_rgb_to_rgba(&rgb, 4, 2, &mut dst)
+            .expect("2x downsample succeeds");
+        assert_eq!((dw, dh), (2, 1));
+        // After mirroring, pixel 0 is emerald and pixel 1 is red.
+        assert_eq!(&dst[0..4], &[0, 180, 120, 255]);
+        assert_eq!(&dst[4..8], &[200, 0, 0, 255]);
+    }
+
+    #[test]
+    fn shared_ai_slot_drops_oldest_and_wakes_on_shutdown() {
+        let slot = Arc::new(SharedAiSlot::new());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let older = Arc::new(PreviewFrame {
+            width: 640,
+            height: 360,
+            rgba: vec![1; 4],
+        });
+        let newer = Arc::new(PreviewFrame {
+            width: 640,
+            height: 360,
+            rgba: vec![9; 4],
+        });
+
+        slot.publish(older);
+        slot.publish(newer);
+
+        let received = slot
+            .take_blocking(&stop)
+            .expect("latest frame must be returned");
+        assert_eq!(received.rgba[0], 9, "older unread frame must be dropped");
+
+        let slot_bg = Arc::clone(&slot);
+        let stop_bg = Arc::clone(&stop);
+        let waiter = thread::spawn(move || slot_bg.take_blocking(&stop_bg));
+        thread::sleep(std::time::Duration::from_millis(15));
+        slot.wake_all();
+        assert!(
+            waiter.join().expect("waiter thread joins cleanly").is_none(),
+            "wake_all must unblock waiting worker and return None"
+        );
     }
 }

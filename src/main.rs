@@ -1,8 +1,8 @@
 mod astrolabe;
 mod audio;
-mod health;
 mod hud;
 mod memory;
+mod omnicron;
 mod onnx_vision;
 mod optics;
 mod vision;
@@ -10,9 +10,9 @@ mod watson;
 
 use crate::astrolabe::AstrolabePlugin;
 use crate::audio::AudioPlugin;
-use crate::health::HealthPlugin;
 use crate::hud::HudPlugin;
 use crate::memory::MemoryPlugin;
+use crate::omnicron::OmnicronPlugin;
 use crate::optics::OpticsPlugin;
 use crate::vision::VisionPlugin;
 use crate::watson::WatsonPlugin;
@@ -37,8 +37,8 @@ fn main() {
             AstrolabePlugin,
             AudioPlugin,
             MemoryPlugin,
+            OmnicronPlugin,
             WatsonPlugin,
-            HealthPlugin,
             VisionPlugin,
             HudPlugin,
         ))

@@ -1,6 +1,8 @@
+use crate::astrolabe::SceneInspectorState;
 use crate::audio::AudioState;
 use crate::memory::MemoryState;
-use crate::optics::{HoloState, OpticsMode};
+use crate::omnicron::{OmnicronState, MAX_HOLOGRAM_CARDS};
+use crate::optics::{HoloState, OpticsMode, ZOOM_MAX, ZOOM_MIN};
 use crate::vision::VisionState;
 use base64::Engine;
 use bevy::prelude::*;
@@ -45,6 +47,15 @@ pub enum WatsonToolCall {
     RecenterHead,
     RememberFact { fact: String },
     ForgetFact { keyword: String },
+    SummonVaultItems {
+        query: Option<String>,
+        limit: Option<usize>,
+    },
+    FocusHologram { index: usize },
+    ClearHolograms,
+    SetZoom { level: f32 },
+    SetLayerVisibility { layer: String, visible: bool },
+    InspectPart { part_name: String },
     SetState { state: WatsonStatus },
     Help,
     Unknown { raw: String },
@@ -224,20 +235,17 @@ fn read_dotenv_var(path: &Path, target_key: &str) -> Option<String> {
         .map(|(_, v)| v)
 }
 
+pub fn read_env_or_dotenv(target_key: &str) -> Option<String> {
+    std::env::var(target_key)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| read_dotenv_var(Path::new(".env"), target_key))
+}
+
 pub fn load_gemini_config() -> Option<GeminiConfig> {
-    let env_path = Path::new(".env");
-
-    let api_key = std::env::var("GEMINI_API_KEY")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| read_dotenv_var(env_path, "GEMINI_API_KEY"))?;
-
-    let model = std::env::var("GEMINI_MODEL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| read_dotenv_var(env_path, "GEMINI_MODEL"))
+    let api_key = read_env_or_dotenv("GEMINI_API_KEY")?;
+    let model = read_env_or_dotenv("GEMINI_MODEL")
         .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
-
     Some(GeminiConfig { api_key, model })
 }
 
@@ -257,6 +265,71 @@ pub fn parse_command(input: &str) -> WatsonToolCall {
             .map(|v| v.clamp(0.0, 1.0))
             .unwrap_or(1.0);
         return WatsonToolCall::Explode { factor };
+    }
+
+    if let Some(rest) = lower.strip_prefix("zoom") {
+        let level = rest
+            .trim_start_matches([':', '=', ' '])
+            .trim_end_matches('x')
+            .parse::<f32>()
+            .ok()
+            .map(|v| v.clamp(ZOOM_MIN, ZOOM_MAX))
+            .unwrap_or(1.0);
+        return WatsonToolCall::SetZoom { level };
+    }
+
+    if lower == "summon" || lower.starts_with("summon ") || lower.starts_with("summon:") {
+        let rest = trimmed["summon".len()..].trim_start_matches([':', ' ']).trim();
+        let query = if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        };
+        return WatsonToolCall::SummonVaultItems { query, limit: None };
+    }
+
+    if let Some(rest) = lower.strip_prefix("focus") {
+        let arg = rest.trim_start_matches([':', '=', ' ', '#']).trim();
+        if arg.is_empty() || arg == "none" || arg == "off" {
+            return WatsonToolCall::FocusHologram { index: 0 };
+        }
+        if let Ok(index) = arg.parse::<usize>() {
+            return WatsonToolCall::FocusHologram { index };
+        }
+    }
+
+    if lower.starts_with("layer ") || lower.starts_with("layer:") {
+        let rest = trimmed["layer".len()..].trim_start_matches([':', ' ']).trim();
+        let parts: Vec<&str> = rest
+            .split(|c: char| c.is_whitespace() || c == ':')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() >= 2 {
+            let last = parts[parts.len() - 1].to_ascii_lowercase();
+            let visible = match last.as_str() {
+                "on" | "show" | "true" | "1" => Some(true),
+                "off" | "hide" | "false" | "0" => Some(false),
+                _ => None,
+            };
+            if let Some(vis) = visible {
+                let layer = parts[..parts.len() - 1].join("_");
+                return WatsonToolCall::SetLayerVisibility {
+                    layer,
+                    visible: vis,
+                };
+            }
+        }
+    }
+
+    if lower.starts_with("inspect ") || lower.starts_with("inspect:") {
+        let part_name = trimmed["inspect".len()..]
+            .trim_start_matches([':', ' '])
+            .trim();
+        if !part_name.is_empty() {
+            return WatsonToolCall::InspectPart {
+                part_name: part_name.to_string(),
+            };
+        }
     }
 
     if lower.starts_with("remember ") || lower.starts_with("remember:") {
@@ -284,6 +357,8 @@ pub fn parse_command(input: &str) -> WatsonToolCall {
     match lower.as_str() {
         "collapse" | "assemble" | "close" => WatsonToolCall::Collapse,
         "reset" | "center" | "home" => WatsonToolCall::Reset,
+        "unfocus" => WatsonToolCall::FocusHologram { index: 0 },
+        "clear_holo" | "clear_holograms" | "clearholo" => WatsonToolCall::ClearHolograms,
         "mode:peppers_ghost" | "mode:ghost" | "peppers_ghost" | "ghost" => {
             WatsonToolCall::SetOpticsMode {
                 mode: OpticsMode::PeppersGhost,
@@ -332,7 +407,7 @@ fn gemini_tools_declaration() -> Value {
             },
             {
                 "name": "reset_view",
-                "description": "Reset the 3D Astrolabe rotation, explode factor, scale, and projection origin to default.",
+                "description": "Reset the 3D Astrolabe rotation, explode factor, zoom, scale, and projection origin to default.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {}
@@ -415,6 +490,91 @@ fn gemini_tools_declaration() -> Value {
                         }
                     },
                     "required": ["keyword"]
+                }
+            },
+            {
+                "name": "summon_vault_items",
+                "description": "Fetch images, PDFs, or notes from 01 OMNICRON (:3005) or Local Vault and float them as 3D hologram cards orbiting the Astrolabe (up to 6 cards).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {
+                            "type": "STRING",
+                            "description": "Optional search keyword to filter vault items by title, tag, domain, or summary."
+                        },
+                        "limit": {
+                            "type": "INTEGER",
+                            "description": "Optional maximum number of hologram cards to summon (1 to 6)."
+                        }
+                    }
+                }
+            },
+            {
+                "name": "focus_hologram",
+                "description": "Bring a specific summoned 3D hologram card to the front-center of the camera for close inspection, or pass 0 to unfocus.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "index": {
+                            "type": "INTEGER",
+                            "description": "1-based hologram card index (1 to 6), or 0 to return all cards to orbit."
+                        }
+                    },
+                    "required": ["index"]
+                }
+            },
+            {
+                "name": "clear_holograms",
+                "description": "Dismiss and clear all floating 3D hologram cards around the Astrolabe.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "set_zoom",
+                "description": "Smoothly zoom the 3D hologram camera in or out between 0.4x (wide) and 2.5x (close-up).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "level": {
+                            "type": "NUMBER",
+                            "description": "Target zoom multiplier from 0.4 to 2.5 (1.0 is default)."
+                        }
+                    },
+                    "required": ["level"]
+                }
+            },
+            {
+                "name": "set_layer_visibility",
+                "description": "Show or hide a 3D Astrolabe scene layer (outer_rings, inner_gears, watson_core, hologram_cards, or all).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "layer": {
+                            "type": "STRING",
+                            "description": "Target layer name: outer_rings, inner_gears, watson_core, hologram_cards, or all."
+                        },
+                        "visible": {
+                            "type": "BOOLEAN",
+                            "description": "True to show the layer, false to hide it."
+                        }
+                    },
+                    "required": ["layer", "visible"]
+                }
+            },
+            {
+                "name": "inspect_part",
+                "description": "Highlight a specific 3D Astrolabe mechanical part in gold/emerald while dimming other parts. Pass 'none' to clear selection.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "part_name": {
+                            "type": "STRING",
+                            "description": "Part id or name (meridian_ring, ecliptic_ring, equatorial_ring, upper_dome, lower_dome, caliper_array, watson_core) or 'none'."
+                        }
+                    },
+                    "required": ["part_name"]
                 }
             }
         ]
@@ -686,6 +846,58 @@ fn parse_function_call(fc: &Value) -> Option<WatsonToolCall> {
                 Some(WatsonToolCall::ForgetFact { keyword })
             }
         }
+        "summon_vault_items" => {
+            let query = args
+                .and_then(|a| a.get("query"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let limit = args
+                .and_then(|a| a.get("limit"))
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round().max(1.0) as u64)))
+                .map(|n| (n as usize).clamp(1, MAX_HOLOGRAM_CARDS));
+            Some(WatsonToolCall::SummonVaultItems { query, limit })
+        }
+        "focus_hologram" => {
+            let index = args
+                .and_then(|a| a.get("index"))
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round().max(0.0) as u64)))
+                .unwrap_or(1) as usize;
+            Some(WatsonToolCall::FocusHologram { index })
+        }
+        "clear_holograms" => Some(WatsonToolCall::ClearHolograms),
+        "set_zoom" => {
+            let level = args
+                .and_then(|a| a.get("level"))
+                .and_then(|v| v.as_f64())
+                .map(|v| (v as f32).clamp(ZOOM_MIN, ZOOM_MAX))
+                .unwrap_or(1.0);
+            Some(WatsonToolCall::SetZoom { level })
+        }
+        "set_layer_visibility" => {
+            let layer = args
+                .and_then(|a| a.get("layer"))
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
+            if layer.is_empty() {
+                return None;
+            }
+            let visible = args
+                .and_then(|a| a.get("visible"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            Some(WatsonToolCall::SetLayerVisibility { layer, visible })
+        }
+        "inspect_part" => {
+            let part_name = args
+                .and_then(|a| a.get("part_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("none")
+                .trim()
+                .to_string();
+            Some(WatsonToolCall::InspectPart { part_name })
+        }
         _ => None,
     }
 }
@@ -777,6 +989,8 @@ fn execute_tool_call(
     vision: &mut VisionState,
     watson: &mut WatsonState,
     memory: &mut MemoryState,
+    omnicron: &mut OmnicronState,
+    inspector: &mut SceneInspectorState,
 ) -> (String, String, LogTone, bool) {
     match call {
         WatsonToolCall::Explode { factor } => {
@@ -800,6 +1014,8 @@ fn execute_tool_call(
         }
         WatsonToolCall::Reset => {
             holo.reset_pose();
+            omnicron.unfocus_card();
+            inspector.clear_selection();
             (
                 "holo.reset".to_string(),
                 "รีเซ็ตมุมมองกลับค่าเริ่มต้นแล้วครับ".to_string(),
@@ -898,6 +1114,49 @@ fn execute_tool_call(
                 false,
             ),
         },
+        WatsonToolCall::SummonVaultItems { query, limit } => {
+            omnicron.request_summon(query.clone(), limit);
+            let reply = match &query {
+                Some(q) => format!("กำลังดึงไฟล์ที่เกี่ยวกับ {q} จากคลังขึ้นมาแสดงครับ"),
+                None => "กำลังเรียกแผ่นโฮโลแกรมจากคลังขึ้นมาแสดงครับ".to_string(),
+            };
+            ("vault.summon".to_string(), reply, LogTone::Tool, false)
+        }
+        WatsonToolCall::FocusHologram { index } => match omnicron.focus_card(index) {
+            Ok(msg) => ("vault.focus".to_string(), msg, LogTone::Tool, false),
+            Err(msg) => ("vault.focus".to_string(), msg, LogTone::Info, false),
+        },
+        WatsonToolCall::ClearHolograms => {
+            omnicron.clear_holograms();
+            (
+                "vault.clear".to_string(),
+                "เก็บแผ่นโฮโลแกรมทั้งหมดแล้วครับ".to_string(),
+                LogTone::Tool,
+                false,
+            )
+        }
+        WatsonToolCall::SetZoom { level } => {
+            let clamped = level.clamp(ZOOM_MIN, ZOOM_MAX);
+            holo.set_zoom(clamped);
+            (
+                "holo.zoom".to_string(),
+                format!("ปรับระยะซูมเป็น {:.2} เท่าแล้วครับ", clamped),
+                LogTone::Tool,
+                false,
+            )
+        }
+        WatsonToolCall::SetLayerVisibility { layer, visible } => {
+            match inspector.set_layer_by_name(&layer, visible) {
+                Ok(msg) => ("scene.layer".to_string(), msg, LogTone::Tool, false),
+                Err(msg) => ("scene.layer".to_string(), msg, LogTone::Error, false),
+            }
+        }
+        WatsonToolCall::InspectPart { part_name } => {
+            match inspector.inspect_part_by_name(&part_name) {
+                Ok(msg) => ("scene.part".to_string(), msg, LogTone::Tool, false),
+                Err(msg) => ("scene.part".to_string(), msg, LogTone::Error, false),
+            }
+        }
         WatsonToolCall::SetState { state } => {
             watson.status = state;
             (
@@ -909,14 +1168,14 @@ fn execute_tool_call(
         }
         WatsonToolCall::Help => (
             "watson.help".to_string(),
-            "Local commands: explode [0..1], collapse, reset, mode:peppers_ghost, mode:monitor, pause, resume, preview:on|off, recenter, remember <fact>, forget <keyword>.".to_string(),
+            "Local commands: explode [0..1], collapse, reset, zoom <0.4..2.5>, summon [query], focus <1..6|0>, clear_holo, layer <name|all> on|off, inspect <part|none>, mode:peppers_ghost, mode:monitor, pause, resume, preview:on|off, recenter, remember <fact>, forget <keyword>.".to_string(),
             LogTone::Info,
             false,
         ),
         WatsonToolCall::Unknown { raw } => (
             "watson.unrecognized".to_string(),
             format!(
-                "ไม่รู้จักคำสั่ง '{}' ลองใช้ explode, collapse, reset, mode:peppers_ghost หรือตั้ง GEMINI_API_KEY",
+                "ไม่รู้จักคำสั่ง '{}' ลองใช้ explode, zoom, summon, layer, inspect, reset หรือตั้ง GEMINI_API_KEY",
                 raw
             ),
             LogTone::Error,
@@ -963,12 +1222,15 @@ impl Plugin for WatsonPlugin {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_watson_prompts(
     mut prompts: MessageReader<WatsonPromptMessage>,
     mut watson: ResMut<WatsonState>,
     mut holo: ResMut<HoloState>,
     mut vision: ResMut<VisionState>,
     mut memory: ResMut<MemoryState>,
+    mut omnicron: ResMut<OmnicronState>,
+    mut inspector: ResMut<SceneInspectorState>,
     audio: Res<AudioState>,
 ) {
     for prompt in prompts.read() {
@@ -1007,6 +1269,8 @@ fn process_watson_prompts(
             &mut holo,
             &mut vision,
             &mut memory,
+            &mut omnicron,
+            &mut inspector,
             &audio,
         );
     }
@@ -1067,17 +1331,21 @@ fn process_watson_audio(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_local_command(
     raw: &str,
     watson: &mut WatsonState,
     holo: &mut HoloState,
     vision: &mut VisionState,
     memory: &mut MemoryState,
+    omnicron: &mut OmnicronState,
+    inspector: &mut SceneInspectorState,
     audio: &AudioState,
 ) {
     let call = parse_command(raw);
     let is_unknown = matches!(call, WatsonToolCall::Unknown { .. });
-    let (tool, reply, tone, hold_state) = execute_tool_call(call, holo, vision, watson, memory);
+    let (tool, reply, tone, hold_state) =
+        execute_tool_call(call, holo, vision, watson, memory, omnicron, inspector);
 
     watson.last_tool = Some(tool.clone());
     if hold_state {
@@ -1096,11 +1364,14 @@ fn dispatch_local_command(
     watson.push_log(format!("WATSON:{tool}"), reply, tone);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poll_gemini_responses(
     mut watson: ResMut<WatsonState>,
     mut holo: ResMut<HoloState>,
     mut vision: ResMut<VisionState>,
     mut memory: ResMut<MemoryState>,
+    mut omnicron: ResMut<OmnicronState>,
+    mut inspector: ResMut<SceneInspectorState>,
     audio: Res<AudioState>,
 ) {
     let mut responses = Vec::new();
@@ -1118,8 +1389,15 @@ fn poll_gemini_responses(
             Ok(parsed) => {
                 let mut tool_summaries = Vec::new();
                 for call in parsed.tool_calls {
-                    let (tool, summary, tone, _) =
-                        execute_tool_call(call, &mut holo, &mut vision, &mut watson, &mut memory);
+                    let (tool, summary, tone, _) = execute_tool_call(
+                        call,
+                        &mut holo,
+                        &mut vision,
+                        &mut watson,
+                        &mut memory,
+                        &mut omnicron,
+                        &mut inspector,
+                    );
                     watson.last_tool = Some(tool.clone());
                     watson.push_log(format!("TOOL:{tool}"), summary.clone(), tone);
                     tool_summaries.push(summary);
@@ -1158,6 +1436,8 @@ fn poll_gemini_responses(
                             &mut holo,
                             &mut vision,
                             &mut memory,
+                            &mut omnicron,
+                            &mut inspector,
                             &audio,
                         );
                         continue;
@@ -1296,7 +1576,7 @@ mod tests {
         let decls = payload["tools"][0]["functionDeclarations"]
             .as_array()
             .expect("functionDeclarations array");
-        assert_eq!(decls.len(), 8);
+        assert_eq!(decls.len(), 14);
     }
 
     #[test]
@@ -1314,6 +1594,12 @@ mod tests {
                         { "functionCall": { "name": "reset_view", "args": {} } },
                         { "functionCall": { "name": "remember_fact", "args": { "fact": "ชื่อผู้ใช้งานคือ Sintrea" } } },
                         { "functionCall": { "name": "forget_fact", "args": { "keyword": "ชั่วคราว" } } },
+                        { "functionCall": { "name": "summon_vault_items", "args": { "query": "บทที่ 5", "limit": 4 } } },
+                        { "functionCall": { "name": "focus_hologram", "args": { "index": 2 } } },
+                        { "functionCall": { "name": "clear_holograms", "args": {} } },
+                        { "functionCall": { "name": "set_zoom", "args": { "level": 1.85 } } },
+                        { "functionCall": { "name": "set_layer_visibility", "args": { "layer": "outer_rings", "visible": false } } },
+                        { "functionCall": { "name": "inspect_part", "args": { "part_name": "caliper_array" } } },
                         { "text": "แยกชิ้นส่วน Astrolabe 75% และบันทึกความจำให้แล้วครับ" }
                     ]
                 }
@@ -1342,7 +1628,45 @@ mod tests {
                 WatsonToolCall::ForgetFact {
                     keyword: "ชั่วคราว".to_string()
                 },
+                WatsonToolCall::SummonVaultItems {
+                    query: Some("บทที่ 5".to_string()),
+                    limit: Some(4),
+                },
+                WatsonToolCall::FocusHologram { index: 2 },
+                WatsonToolCall::ClearHolograms,
+                WatsonToolCall::SetZoom { level: 1.85 },
+                WatsonToolCall::SetLayerVisibility {
+                    layer: "outer_rings".to_string(),
+                    visible: false,
+                },
+                WatsonToolCall::InspectPart {
+                    part_name: "caliper_array".to_string(),
+                },
             ]
+        );
+
+        assert_eq!(parse_command("zoom 2.0"), WatsonToolCall::SetZoom { level: 2.0 });
+        assert_eq!(
+            parse_command("summon pascal"),
+            WatsonToolCall::SummonVaultItems {
+                query: Some("pascal".to_string()),
+                limit: None,
+            }
+        );
+        assert_eq!(parse_command("focus 3"), WatsonToolCall::FocusHologram { index: 3 });
+        assert_eq!(parse_command("clear_holo"), WatsonToolCall::ClearHolograms);
+        assert_eq!(
+            parse_command("layer outer_rings off"),
+            WatsonToolCall::SetLayerVisibility {
+                layer: "outer_rings".to_string(),
+                visible: false,
+            }
+        );
+        assert_eq!(
+            parse_command("inspect watson_core"),
+            WatsonToolCall::InspectPart {
+                part_name: "watson_core".to_string(),
+            }
         );
     }
 

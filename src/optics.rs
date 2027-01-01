@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub const BG_MONITOR: Color = Color::srgb(0.0196, 0.0196, 0.0314); // #050508
 pub const BG_PEPPERS_GHOST: Color = Color::BLACK; // #000000
+pub const ZOOM_MIN: f32 = 0.4;
+pub const ZOOM_MAX: f32 = 2.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +34,8 @@ pub struct HoloState {
     pub current_explode: f32,
     pub target_scale: f32,
     pub current_scale: f32,
+    pub target_zoom: f32,
+    pub current_zoom: f32,
     pub target_head: Vec3,
     pub current_head: Vec3,
     pub camera_tracking_active: bool,
@@ -52,6 +56,8 @@ impl Default for HoloState {
             current_explode: 0.0,
             target_scale: 1.0,
             current_scale: 1.0,
+            target_zoom: 1.0,
+            current_zoom: 1.0,
             target_head: Vec3::ZERO,
             current_head: Vec3::ZERO,
             camera_tracking_active: false,
@@ -76,8 +82,12 @@ impl HoloState {
         self.target_scale = (1.0 + self.target_explode * 0.16).clamp(0.65, 1.65);
     }
 
-    pub fn set_scale(&mut self, scale: f32) {
-        self.target_scale = scale.clamp(0.65, 1.65);
+    pub fn set_zoom(&mut self, level: f32) {
+        self.target_zoom = level.clamp(ZOOM_MIN, ZOOM_MAX);
+    }
+
+    pub fn zoom_by(&mut self, delta: f32) {
+        self.set_zoom(self.target_zoom + delta);
     }
 
     pub fn set_head_offset(&mut self, offset: Vec3) {
@@ -94,6 +104,7 @@ impl HoloState {
         self.angular_velocity = Vec2::ZERO;
         self.target_explode = 0.0;
         self.target_scale = 1.0;
+        self.target_zoom = 1.0;
         if !self.camera_tracking_active {
             self.target_head = Vec3::ZERO;
         }
@@ -107,6 +118,7 @@ pub struct HoloCamera;
 pub struct OffAxisProjection {
     pub aspect: f32,
     pub min_half_extent: f32,
+    pub zoom: f32,
     pub near: f32,
     pub far: f32,
     pub eye_offset: Vec3,
@@ -118,6 +130,7 @@ impl Default for OffAxisProjection {
         Self {
             aspect: 16.0 / 9.0,
             min_half_extent: 1.9,
+            zoom: 1.0,
             near: 0.1,
             far: 60.0,
             eye_offset: Vec3::new(0.0, 0.0, 6.6),
@@ -129,11 +142,12 @@ impl Default for OffAxisProjection {
 impl OffAxisProjection {
     pub fn frustum_bounds(&self) -> (f32, f32, f32, f32) {
         let aspect = self.aspect.max(0.25);
-        // Keep both screen axes >= min_half_extent so portrait windows never clip the outer ring.
+        let effective_extent = self.min_half_extent / self.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+        // Keep both screen axes >= effective_extent so portrait windows never clip the outer ring.
         let half_h = if aspect < 1.0 {
-            self.min_half_extent / aspect
+            effective_extent / aspect
         } else {
-            self.min_half_extent
+            effective_extent
         };
         let half_w = half_h * aspect;
 
@@ -297,6 +311,14 @@ fn handle_keyboard_shortcuts(
     if keys.just_pressed(KeyCode::Space) {
         holo.motion_paused = !holo.motion_paused;
     }
+
+    if keys.just_pressed(KeyCode::Equal) || keys.just_pressed(KeyCode::NumpadAdd) {
+        holo.zoom_by(0.15);
+    }
+
+    if keys.just_pressed(KeyCode::Minus) || keys.just_pressed(KeyCode::NumpadSubtract) {
+        holo.zoom_by(-0.15);
+    }
 }
 
 fn handle_mouse_fallback(
@@ -356,11 +378,10 @@ fn handle_mouse_fallback(
             MouseScrollUnit::Pixel => wheel.y * 0.002,
         };
         if shift {
-            let next_scale = holo.target_scale + step * 0.7;
-            holo.set_scale(next_scale);
-        } else {
             let next_explode = holo.target_explode + step;
             holo.set_explode(next_explode);
+        } else {
+            holo.zoom_by(step * 1.4);
         }
     }
 }
@@ -395,6 +416,7 @@ fn step_holo_smoothing(
     holo.current_rot_y = holo.current_rot_y.lerp(holo.target_rot_y, rot_smooth);
     holo.current_explode = holo.current_explode.lerp(holo.target_explode, geom_smooth);
     holo.current_scale = holo.current_scale.lerp(holo.target_scale, geom_smooth);
+    holo.current_zoom = holo.current_zoom.lerp(holo.target_zoom, geom_smooth);
     holo.current_head = holo.current_head.lerp(holo.target_head, head_smooth);
 }
 
@@ -430,6 +452,7 @@ fn sync_off_axis_camera(
         if let Some(off_axis) = custom.get_mut::<OffAxisProjection>() {
             off_axis.eye_offset = eye;
             off_axis.mirror_x = is_ghost;
+            off_axis.zoom = holo.current_zoom;
         }
     }
 }
@@ -476,5 +499,37 @@ mod tests {
         assert!((bottom + top).abs() < 1e-6);
         assert!((half_w_at_screen - 1.9).abs() < 1e-4);
         assert!(half_h_at_screen > 3.1);
+    }
+
+    #[test]
+    fn zoom_clamps_to_bounds_and_scales_frustum_inversely() {
+        let mut holo = HoloState::default();
+        assert!((holo.target_zoom - 1.0).abs() < 1e-6);
+
+        holo.set_zoom(9.9);
+        assert!((holo.target_zoom - ZOOM_MAX).abs() < 1e-6);
+
+        holo.set_zoom(0.05);
+        assert!((holo.target_zoom - ZOOM_MIN).abs() < 1e-6);
+
+        holo.zoom_by(0.6);
+        assert!((holo.target_zoom - 1.0).abs() < 1e-5);
+
+        holo.set_zoom(2.0);
+        holo.reset_pose();
+        assert!((holo.target_zoom - 1.0).abs() < 1e-6);
+
+        let proj_1x = OffAxisProjection {
+            zoom: 1.0,
+            ..Default::default()
+        };
+        let proj_2x = OffAxisProjection {
+            zoom: 2.0,
+            ..Default::default()
+        };
+        let (_, r1, _, t1) = proj_1x.frustum_bounds();
+        let (_, r2, _, t2) = proj_2x.frustum_bounds();
+        assert!((r1 / r2 - 2.0).abs() < 1e-5);
+        assert!((t1 / t2 - 2.0).abs() < 1e-5);
     }
 }

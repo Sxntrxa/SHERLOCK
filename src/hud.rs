@@ -1,8 +1,11 @@
+use crate::astrolabe::{SceneInspectorState, SceneLayer, ASTROLABE_PARTS};
 use crate::audio::{AudioState, ListenStatus, TtsBackend};
-use crate::health::{OmnicronHealth, OmnicronLinkStatus};
 use crate::memory::MemoryState;
-use crate::onnx_vision::HAND_CONNECTIONS;
-use crate::optics::{HoloState, OpticsMode};
+use crate::omnicron::{OmnicronLinkStatus, OmnicronState};
+use crate::onnx_vision::{
+    HAND_CONNECTIONS, PRECISION_TRIGGER_THRESHOLD, STABILITY_TRIGGER_THRESHOLD,
+};
+use crate::optics::{HoloState, OpticsMode, ZOOM_MAX, ZOOM_MIN};
 use crate::vision::{ActiveGesture, GestureCommand, VisionState, VisionStatus};
 use crate::watson::{LogTone, WatsonPromptMessage, WatsonState, WatsonStatus};
 use bevy::prelude::*;
@@ -24,6 +27,7 @@ const BORDER: egui::Color32 = egui::Color32::from_rgb(0x5e, 0x64, 0x75);
 const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0xf4, 0xf1, 0xea);
 const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(0xb0, 0xb5, 0xc0);
 const ACCENT_GOLD: egui::Color32 = egui::Color32::from_rgb(0xc5, 0xa0, 0x59);
+const ACCENT_EMERALD: egui::Color32 = egui::Color32::from_rgb(0x10, 0xb9, 0x81);
 const ACCENT_CYAN: egui::Color32 = egui::Color32::from_rgb(0x7c, 0xc7, 0xe8);
 const STATUS_OK: egui::Color32 = egui::Color32::from_rgb(0x6e, 0xe7, 0xb7);
 const STATUS_WARN: egui::Color32 = egui::Color32::from_rgb(0xf0, 0xc6, 0x74);
@@ -38,6 +42,7 @@ struct HudFormState {
     last_preview_seq: u64,
     memory_drawer_open: bool,
     gesture_trainer_open: bool,
+    inspector_open: bool,
     gesture_name_input: String,
     gesture_command_choice: GestureCommand,
 }
@@ -52,6 +57,7 @@ impl Default for HudFormState {
             last_preview_seq: 0,
             memory_drawer_open: false,
             gesture_trainer_open: false,
+            inspector_open: true,
             gesture_name_input: String::new(),
             gesture_command_choice: GestureCommand::Explode,
         }
@@ -223,8 +229,18 @@ fn paint_vision_overlays(
 
     // 21-point hand skeleton bones and joints per detected hand.
     for hand in &vision.hands_overlay {
-        let bone_color = if hand.pinched { ACCENT_GOLD } else { STATUS_OK };
-        let joint_color = if hand.pinched { TEXT_PRIMARY } else { STATUS_OK };
+        let bone_color = if hand.is_fist {
+            ACCENT_CYAN
+        } else if hand.pinched {
+            ACCENT_GOLD
+        } else {
+            STATUS_OK
+        };
+        let joint_color = if hand.is_fist || hand.pinched {
+            TEXT_PRIMARY
+        } else {
+            STATUS_OK
+        };
 
         for &(a, b) in &HAND_CONNECTIONS {
             let pa = to_screen_pos(rect, hand.landmarks[a]);
@@ -239,7 +255,10 @@ fn paint_vision_overlays(
             painter.circle_filled(p, radius, joint_color);
         }
 
-        if hand.pinched {
+        if hand.is_fist {
+            let palm = to_screen_pos(rect, [hand.palm_center.x, hand.palm_center.y]);
+            painter.circle_stroke(palm, 11.0, egui::Stroke::new(2.0, ACCENT_CYAN));
+        } else if hand.pinched {
             let center = to_screen_pos(rect, [hand.pinch_centroid.x, hand.pinch_centroid.y]);
             painter.circle_stroke(center, 9.0, egui::Stroke::new(2.0, ACCENT_GOLD));
         }
@@ -272,6 +291,78 @@ fn paint_vision_overlays(
     }
 }
 
+fn render_telemetry_bar_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value_pct: f32,
+    threshold_pct: f32,
+    active: bool,
+    fill_color: egui::Color32,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_sized(
+            [68.0, 14.0],
+            egui::Label::new(
+                egui::RichText::new(label)
+                    .monospace()
+                    .size(10.5)
+                    .color(TEXT_SECONDARY),
+            ),
+        );
+
+        let bar_w = (ui.available_width() - 42.0).max(80.0);
+        let (bar_rect, _) =
+            ui.allocate_exact_size(egui::vec2(bar_w, 8.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(bar_rect, 1.0, SURFACE);
+        p.rect_stroke(
+            bar_rect,
+            1.0,
+            egui::Stroke::new(1.0, BORDER),
+            egui::StrokeKind::Inside,
+        );
+
+        if active {
+            let clamped = (value_pct / 100.0).clamp(0.0, 1.0);
+            let inner = bar_rect.shrink(1.0);
+            if clamped > 0.0 {
+                let fill_rect = egui::Rect::from_min_size(
+                    inner.min,
+                    egui::vec2(inner.width() * clamped, inner.height()),
+                );
+                p.rect_filled(fill_rect, 0.0, fill_color);
+            }
+        }
+
+        // Threshold tick mark so the operator sees the exact lock line.
+        let tick_x = bar_rect.left() + bar_rect.width() * (threshold_pct / 100.0).clamp(0.0, 1.0);
+        p.line_segment(
+            [
+                egui::pos2(tick_x, bar_rect.top()),
+                egui::pos2(tick_x, bar_rect.bottom()),
+            ],
+            egui::Stroke::new(1.0, TEXT_PRIMARY),
+        );
+
+        let value_text = if active {
+            format!("{:3.0}%", value_pct.clamp(0.0, 100.0))
+        } else {
+            " --%".to_string()
+        };
+        let value_color = if active { fill_color } else { TEXT_SECONDARY };
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(value_text)
+                    .monospace()
+                    .strong()
+                    .size(10.5)
+                    .color(value_color),
+            );
+        });
+    });
+}
+
 fn render_vision_preview_panel(
     ctx: &egui::Context,
     vision: &VisionState,
@@ -301,8 +392,10 @@ fn render_vision_preview_panel(
     }
 
     let screen_h = ctx.content_rect().height().max(480.0);
-    let preview_w = 306.0_f32.min((screen_h * 0.28).clamp(132.0, 228.0) * (4.0 / 3.0));
-    let preview_h = preview_w * 0.75;
+    let aspect = vision.frame_aspect.clamp(1.2, 2.0);
+    let max_preview_h = (screen_h * 0.24).clamp(124.0, 186.0);
+    let preview_w = (max_preview_h * aspect).min(330.0);
+    let preview_h = preview_w / aspect;
 
     egui::Area::new(egui::Id::new("sherlock_vision_preview"))
         .anchor(egui::Align2::LEFT_TOP, egui::vec2(18.0, 84.0))
@@ -312,15 +405,15 @@ fn render_vision_preview_panel(
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("VISION TRACKING // V4L2 LIVE")
+                        egui::RichText::new("VISION // 16:9 LIVE")
                             .monospace()
                             .strong()
                             .size(11.5)
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let fps_label = if vision.is_active() && vision.vision_fps > 0.1 {
-                            format!("{:.1} FPS", vision.vision_fps)
+                        let fps_label = if vision.is_active() {
+                            format!("CAM: {:2.0} FPS | AI: {:2.0} FPS", vision.cam_fps, vision.ai_fps)
                         } else {
                             "STANDBY".to_string()
                         };
@@ -333,7 +426,7 @@ fn render_vision_preview_panel(
                             egui::RichText::new(fps_label)
                                 .monospace()
                                 .strong()
-                                .size(11.0)
+                                .size(10.5)
                                 .color(fps_color),
                         );
                     });
@@ -343,16 +436,17 @@ fn render_vision_preview_panel(
                     let gesture_color = if vision.is_recording_gesture() {
                         ACCENT_GOLD
                     } else if vision.custom_gesture_label.is_some() {
-                        STATUS_OK
+                        ACCENT_EMERALD
+                    } else if !vision.spatial_control_enabled {
+                        TEXT_SECONDARY
                     } else {
                         match vision.gesture {
                             ActiveGesture::None => TEXT_SECONDARY,
-                            ActiveGesture::OrbitPinch | ActiveGesture::ExplodeDualPinch => {
+                            ActiveGesture::PinchZoom | ActiveGesture::ExplodeDualPinch => {
                                 ACCENT_GOLD
                             }
-                            ActiveGesture::OpenPalmHold | ActiveGesture::ResetTriggered => {
-                                ACCENT_CYAN
-                            }
+                            ActiveGesture::FistOrbit => ACCENT_CYAN,
+                            ActiveGesture::SwipeNext | ActiveGesture::SwipePrev => ACCENT_EMERALD,
                         }
                     };
                     ui.label(
@@ -378,27 +472,25 @@ fn render_vision_preview_panel(
                             let pct = (vision.custom_gesture_progress * 100.0).round() as u32;
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "{:.2} | {pct}%",
-                                    vision.custom_gesture_score
+                                    "{:.0}% | {pct}%",
+                                    vision.precision_pct
                                 ))
                                 .monospace()
                                 .strong()
                                 .size(11.0)
-                                .color(STATUS_OK),
+                                .color(ACCENT_EMERALD),
                             );
                         });
-                    } else if matches!(
-                        vision.gesture,
-                        ActiveGesture::OpenPalmHold | ActiveGesture::ResetTriggered
-                    ) {
+                    } else if vision.spatial_control_enabled
+                        && vision.gesture == ActiveGesture::PinchZoom
+                    {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let pct = (vision.open_palm_progress * 100.0).round() as u32;
                             ui.label(
-                                egui::RichText::new(format!("{pct}%"))
+                                egui::RichText::new(format!("{:.2}x", holo.target_zoom))
                                     .monospace()
                                     .strong()
                                     .size(11.0)
-                                    .color(ACCENT_CYAN),
+                                    .color(ACCENT_GOLD),
                             );
                         });
                     }
@@ -407,12 +499,7 @@ fn render_vision_preview_panel(
                 let bar_info = if vision.is_recording_gesture() {
                     Some((vision.recording_progress, ACCENT_GOLD))
                 } else if vision.custom_gesture_label.is_some() {
-                    Some((vision.custom_gesture_progress, STATUS_OK))
-                } else if matches!(
-                    vision.gesture,
-                    ActiveGesture::OpenPalmHold | ActiveGesture::ResetTriggered
-                ) {
-                    Some((vision.open_palm_progress, ACCENT_CYAN))
+                    Some((vision.custom_gesture_progress, ACCENT_EMERALD))
                 } else {
                     None
                 };
@@ -432,9 +519,13 @@ fn render_vision_preview_panel(
 
                 ui.add_space(6.0);
 
-                let (img_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(preview_w, preview_h),
+                let (slot_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(330.0, preview_h),
                     egui::Sense::hover(),
+                );
+                let img_rect = egui::Rect::from_center_size(
+                    slot_rect.center(),
+                    egui::vec2(preview_w, preview_h),
                 );
                 let painter = ui.painter_at(img_rect);
                 painter.rect_filled(img_rect, 2.0, GROUND);
@@ -478,9 +569,9 @@ fn render_vision_preview_panel(
                     }
                 } else {
                     let msg = match &vision.status {
-                        VisionStatus::Off => "Camera off. Click 'Camera: Off' to start V4L2 640x480.",
+                        VisionStatus::Off => "Camera off. Click 'Camera: Off' to start V4L2 16:9.",
                         VisionStatus::FallbackError(err) => err.as_str(),
-                        VisionStatus::ActiveV4l2 { .. } => "Waiting for first V4L2 video frame...",
+                        VisionStatus::ActiveV4l2 { .. } => "Waiting for first V4L2 16:9 frame...",
                     };
                     let color = match &vision.status {
                         VisionStatus::FallbackError(_) => STATUS_ERR,
@@ -494,14 +585,332 @@ fn render_vision_preview_panel(
                         color,
                     );
                 }
+
+                ui.add_space(6.0);
+
+                // Geometric Precision Engine readout: closest custom gesture, finger deviation hint,
+                // Precision (0-100%) and Stability (0-100%) meters.
+                egui::Frame::NONE
+                    .fill(GROUND)
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(egui::CornerRadius::same(2))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(314.0);
+                        let hand_live = vision.is_active() && !vision.hands_overlay.is_empty();
+                        let has_gestures = !vision.custom_gestures.is_empty();
+                        let precision_live = hand_live && has_gestures;
+                        let is_locked = precision_live
+                            && vision.precision_pct >= PRECISION_TRIGGER_THRESHOLD
+                            && vision.stability_pct >= STABILITY_TRIGGER_THRESHOLD;
+
+                        ui.horizontal(|ui| {
+                            let (target_label, target_color) = if !has_gestures {
+                                ("TARGET: NO SAVED GESTURE".to_string(), TEXT_SECONDARY)
+                            } else if let Some(closest) = &vision.closest_gesture_name {
+                                (
+                                    format!("TARGET: {closest}"),
+                                    if is_locked {
+                                        ACCENT_EMERALD
+                                    } else {
+                                        TEXT_PRIMARY
+                                    },
+                                )
+                            } else {
+                                ("TARGET: --".to_string(), TEXT_SECONDARY)
+                            };
+                            ui.label(
+                                egui::RichText::new(target_label)
+                                    .monospace()
+                                    .strong()
+                                    .size(10.5)
+                                    .color(target_color),
+                            );
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (hint_text, hint_color) = if !precision_live {
+                                        ("--".to_string(), TEXT_SECONDARY)
+                                    } else if let Some(hint) = &vision.deviation_hint {
+                                        if hint == "LOCKED" {
+                                            ("LOCKED".to_string(), ACCENT_EMERALD)
+                                        } else {
+                                            (hint.clone(), ACCENT_GOLD)
+                                        }
+                                    } else {
+                                        ("TRACKING".to_string(), TEXT_SECONDARY)
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(hint_text)
+                                            .monospace()
+                                            .strong()
+                                            .size(10.5)
+                                            .color(hint_color),
+                                    );
+                                },
+                            );
+                        });
+
+                        ui.add_space(4.0);
+
+                        let precision_color =
+                            if vision.precision_pct >= PRECISION_TRIGGER_THRESHOLD {
+                                ACCENT_EMERALD
+                            } else if vision.precision_pct >= 65.0 {
+                                ACCENT_GOLD
+                            } else {
+                                TEXT_SECONDARY
+                            };
+                        render_telemetry_bar_row(
+                            ui,
+                            "PRECISION",
+                            vision.precision_pct,
+                            PRECISION_TRIGGER_THRESHOLD,
+                            precision_live,
+                            precision_color,
+                        );
+
+                        ui.add_space(3.0);
+
+                        let stability_color =
+                            if vision.stability_pct >= STABILITY_TRIGGER_THRESHOLD {
+                                ACCENT_EMERALD
+                            } else if vision.stability_pct >= 40.0 {
+                                ACCENT_GOLD
+                            } else {
+                                STATUS_WARN
+                            };
+                        render_telemetry_bar_row(
+                            ui,
+                            "STABILITY",
+                            vision.stability_pct,
+                            STABILITY_TRIGGER_THRESHOLD,
+                            hand_live,
+                            stability_color,
+                        );
+                    });
             });
         });
 }
 
+fn render_inspector_panel(
+    ctx: &egui::Context,
+    inspector: &mut SceneInspectorState,
+    omnicron: &OmnicronState,
+) {
+    let screen_h = ctx.content_rect().height().max(540.0);
+    let max_body_h = (screen_h - 460.0).clamp(180.0, 340.0);
+
+    egui::Area::new(egui::Id::new("sherlock_inspector"))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-18.0, 58.0))
+        .show(ctx, |ui| {
+            panel_frame().show(ui, |ui| {
+                ui.set_width(300.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("sherlock_inspector_scroll")
+                    .max_height(max_body_h)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("LAYERS")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let show_all = egui::Button::new(
+                                        egui::RichText::new("Show All")
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(ACCENT_EMERALD),
+                                    )
+                                    .fill(GROUND)
+                                    .stroke(egui::Stroke::new(1.0, BORDER))
+                                    .corner_radius(egui::CornerRadius::same(2))
+                                    .min_size(egui::vec2(64.0, 20.0));
+                                    if ui.add(show_all).clicked() {
+                                        inspector.show_all_layers();
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+
+                        for layer in SceneLayer::ALL {
+                            let visible = inspector.is_layer_visible(layer);
+                            let solo = inspector.is_layer_solo(layer);
+                            ui.horizontal(|ui| {
+                                let label = if layer == SceneLayer::HologramCards
+                                    && !omnicron.cards.is_empty()
+                                {
+                                    format!("{} ({})", layer.label(), omnicron.cards.len())
+                                } else {
+                                    layer.label().to_string()
+                                };
+                                let toggle_btn = egui::Button::new(
+                                    egui::RichText::new(if visible {
+                                        format!("ON  {label}")
+                                    } else {
+                                        format!("OFF {label}")
+                                    })
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(if visible { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                                )
+                                .fill(if visible { SURFACE_HOVER } else { GROUND })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if visible { ACCENT_EMERALD } else { BORDER },
+                                ))
+                                .corner_radius(egui::CornerRadius::same(2))
+                                .min_size(egui::vec2(236.0, 22.0));
+                                if ui
+                                    .add(toggle_btn)
+                                    .on_hover_text(format!("{} ({})", layer.thai_label(), layer.id()))
+                                    .clicked()
+                                {
+                                    inspector.toggle_layer(layer);
+                                }
+
+                                let solo_btn = egui::Button::new(
+                                    egui::RichText::new("Solo")
+                                        .monospace()
+                                        .strong()
+                                        .size(10.5)
+                                        .color(if solo { GROUND } else { ACCENT_GOLD }),
+                                )
+                                .fill(if solo { ACCENT_GOLD } else { GROUND })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if solo { ACCENT_GOLD } else { BORDER },
+                                ))
+                                .corner_radius(egui::CornerRadius::same(2))
+                                .min_size(egui::vec2(48.0, 22.0));
+                                if ui
+                                    .add(solo_btn)
+                                    .on_hover_text("แสดงเฉพาะ Layer นี้ (กดซ้ำเพื่อแสดงทั้งหมด)")
+                                    .clicked()
+                                {
+                                    inspector.solo_layer(layer);
+                                }
+                            });
+                        }
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("PARTS")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let has_sel = inspector.selected_part_id.is_some();
+                                    let clear_btn = egui::Button::new(
+                                        egui::RichText::new("Clear Selection")
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(if has_sel {
+                                                ACCENT_GOLD
+                                            } else {
+                                                TEXT_SECONDARY
+                                            }),
+                                    )
+                                    .fill(GROUND)
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        if has_sel { ACCENT_GOLD } else { BORDER },
+                                    ))
+                                    .corner_radius(egui::CornerRadius::same(2))
+                                    .min_size(egui::vec2(104.0, 20.0));
+                                    if ui.add_enabled(has_sel, clear_btn).clicked() {
+                                        inspector.clear_selection();
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                            for part in &ASTROLABE_PARTS {
+                                let selected = inspector.selected_part_id == Some(part.id);
+                                let part_btn = egui::Button::new(
+                                    egui::RichText::new(part.name)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(if selected { GROUND } else { TEXT_PRIMARY }),
+                                )
+                                .fill(if selected { ACCENT_GOLD } else { GROUND })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if selected { ACCENT_GOLD } else { BORDER },
+                                ))
+                                .corner_radius(egui::CornerRadius::same(2))
+                                .min_size(egui::vec2(0.0, 22.0));
+                                if ui
+                                    .add(part_btn)
+                                    .on_hover_text(part.description)
+                                    .clicked()
+                                {
+                                    inspector.toggle_part(part.id);
+                                }
+                            }
+                        });
+
+                        if let Some(part) = inspector.selected_part() {
+                            ui.add_space(6.0);
+                            egui::Frame::NONE
+                                .fill(GROUND)
+                                .stroke(egui::Stroke::new(1.0, ACCENT_EMERALD))
+                                .corner_radius(egui::CornerRadius::same(2))
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_width(282.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(part.name)
+                                                .monospace()
+                                                .strong()
+                                                .size(11.5)
+                                                .color(ACCENT_GOLD),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(part.layer.label())
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(ACCENT_EMERALD),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(part.description)
+                                            .size(11.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                });
+                        }
+                    });
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_hud_system(
     mut contexts: EguiContexts,
     mut holo: ResMut<HoloState>,
-    mut health: ResMut<OmnicronHealth>,
+    mut omnicron: ResMut<OmnicronState>,
+    mut inspector: ResMut<SceneInspectorState>,
     mut vision: ResMut<VisionState>,
     mut watson: ResMut<WatsonState>,
     mut memory: ResMut<MemoryState>,
@@ -585,6 +994,10 @@ fn render_hud_system(
                     vision.preview_visible = !vision.preview_visible;
                 }
 
+                if control_button(ui, "Inspector", form.inspector_open).clicked() {
+                    form.inspector_open = !form.inspector_open;
+                }
+
                 let motion_label = if holo.motion_paused {
                     "Resume Motion"
                 } else {
@@ -596,9 +1009,15 @@ fn render_hud_system(
 
                 if control_button(ui, "Reset (R)", false).clicked() {
                     holo.reset_pose();
+                    omnicron.unfocus_card();
+                    inspector.clear_selection();
                 }
             });
         });
+
+    if form.inspector_open {
+        render_inspector_panel(ctx, &mut inspector, &omnicron);
+    }
 
     if vision.preview_visible {
         render_vision_preview_panel(ctx, &vision, &holo, &mut form);
@@ -627,31 +1046,51 @@ fn render_hud_system(
                         .stroke(egui::Stroke::new(1.0, BORDER))
                         .corner_radius(egui::CornerRadius::same(2));
                         if ui.add(refresh).clicked() {
-                            health.request_probe();
+                            omnicron.request_probe();
                         }
                     });
                 });
                 ui.separator();
 
-                let (omni_text, omni_color, omni_tip) = match &health.status {
-                    OmnicronLinkStatus::Checking => {
-                        ("CHECKING...".to_string(), STATUS_WARN, None)
-                    }
-                    OmnicronLinkStatus::Online {
-                        http_status,
-                        latency_ms,
-                    } => (
-                        format!("ONLINE (HTTP {http_status} / {latency_ms}ms)"),
-                        STATUS_OK,
-                        Some("01 OMNICRON (S.I.N.T.R.E.A.) reachable at http://127.0.0.1:3005"),
-                    ),
-                    OmnicronLinkStatus::Offline { reason } => (
-                        "OFFLINE (:3005)".to_string(),
-                        STATUS_WARN,
-                        Some(reason.as_str()),
-                    ),
-                };
-                status_row(ui, "01 OMNICRON (:3005)", &omni_text, omni_color, omni_tip);
+                let (omni_text, omni_color, omni_tip): (String, egui::Color32, Option<String>) =
+                    match &omnicron.status {
+                        OmnicronLinkStatus::Checking => {
+                            ("CHECKING...".to_string(), STATUS_WARN, None)
+                        }
+                        OmnicronLinkStatus::Online {
+                            latency_ms,
+                            item_count,
+                        } => (
+                            "ONLINE (:3005)".to_string(),
+                            STATUS_OK,
+                            Some(format!(
+                                "01 OMNICRON live at http://127.0.0.1:3005 ({latency_ms}ms, {item_count} items)"
+                            )),
+                        ),
+                        OmnicronLinkStatus::LocalVault {
+                            dir_label,
+                            dir_path,
+                            item_count,
+                        } => (
+                            "LOCAL VAULT".to_string(),
+                            ACCENT_CYAN,
+                            Some(format!(
+                                "Local Vault fallback ({dir_label}: {item_count} items) at {dir_path}"
+                            )),
+                        ),
+                        OmnicronLinkStatus::Offline { reason } => (
+                            "OFFLINE".to_string(),
+                            STATUS_WARN,
+                            Some(reason.clone()),
+                        ),
+                    };
+                status_row(
+                    ui,
+                    "01 OMNICRON (:3005)",
+                    &omni_text,
+                    omni_color,
+                    omni_tip.as_deref(),
+                );
 
                 let watson_color = match watson.status {
                     WatsonStatus::Idle => ACCENT_CYAN,
@@ -671,39 +1110,198 @@ fn render_hud_system(
                         onnx_hands,
                         onnx_face,
                         ..
-                    } => match vision.gesture {
-                        ActiveGesture::OrbitPinch => ("1-HAND ORBIT".to_string(), ACCENT_GOLD),
-                        ActiveGesture::ExplodeDualPinch => {
-                            ("2-HAND EXPLODE".to_string(), ACCENT_GOLD)
-                        }
-                        ActiveGesture::OpenPalmHold => (
-                            format!(
-                                "HOLD RESET {}%",
-                                (vision.open_palm_progress * 100.0).round() as u32
-                            ),
-                            ACCENT_CYAN,
-                        ),
-                        ActiveGesture::ResetTriggered => ("POSE RESET".to_string(), STATUS_OK),
-                        ActiveGesture::None => {
-                            if *onnx_hands && *onnx_face {
-                                (format!("ONNX {width}x{height} LIVE"), STATUS_OK)
-                            } else {
-                                (format!("V4L2 {width}x{height} (NO ONNX)"), STATUS_WARN)
+                    } => {
+                        if !vision.spatial_control_enabled {
+                            ("SPATIAL HAND OFF".to_string(), TEXT_SECONDARY)
+                        } else {
+                            match vision.gesture {
+                                ActiveGesture::PinchZoom => {
+                                    ("SPATIAL: PINCH ZOOM".to_string(), ACCENT_GOLD)
+                                }
+                                ActiveGesture::FistOrbit => {
+                                    ("SPATIAL: FIST ORBIT".to_string(), ACCENT_CYAN)
+                                }
+                                ActiveGesture::ExplodeDualPinch => {
+                                    ("SPATIAL: 2-HAND EXPLODE".to_string(), ACCENT_GOLD)
+                                }
+                                ActiveGesture::SwipeNext => {
+                                    ("SPATIAL: SWIPE NEXT".to_string(), ACCENT_EMERALD)
+                                }
+                                ActiveGesture::SwipePrev => {
+                                    ("SPATIAL: SWIPE PREV".to_string(), ACCENT_EMERALD)
+                                }
+                                ActiveGesture::None => {
+                                    if *onnx_hands && *onnx_face {
+                                        (format!("ONNX {width}x{height} LIVE"), STATUS_OK)
+                                    } else {
+                                        (
+                                            format!("V4L2 {width}x{height} (NO ONNX)"),
+                                            STATUS_WARN,
+                                        )
+                                    }
+                                }
                             }
                         }
-                    },
+                    }
                 };
                 status_row(ui, "Input Tracking", &vision_text, vision_color, None);
 
                 ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let summon_label = if omnicron.is_loading {
+                        "Summoning...".to_string()
+                    } else if omnicron.cards.is_empty() {
+                        "Summon Vault".to_string()
+                    } else {
+                        format!("Summon Vault ({})", omnicron.cards.len())
+                    };
+                    let summon_btn = egui::Button::new(
+                        egui::RichText::new(summon_label)
+                            .monospace()
+                            .strong()
+                            .size(11.5)
+                            .color(GROUND),
+                    )
+                    .fill(ACCENT_GOLD)
+                    .stroke(egui::Stroke::new(1.0, ACCENT_GOLD))
+                    .corner_radius(egui::CornerRadius::same(2))
+                    .min_size(egui::vec2(178.0, 26.0));
+                    if ui
+                        .add_enabled(!omnicron.is_loading, summon_btn)
+                        .on_hover_text("ดึงรูปภาพ/โน้ตจาก 01 OMNICRON หรือ Local Vault มาลอยรอบ Astrolabe")
+                        .clicked()
+                    {
+                        omnicron.request_summon(None, None);
+                    }
+
+                    let has_cards = !omnicron.cards.is_empty();
+                    let clear_btn = egui::Button::new(
+                        egui::RichText::new("Clear Holo")
+                            .monospace()
+                            .size(11.5)
+                            .color(if has_cards {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            }),
+                    )
+                    .fill(GROUND)
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        if has_cards { ACCENT_EMERALD } else { BORDER },
+                    ))
+                    .corner_radius(egui::CornerRadius::same(2))
+                    .min_size(egui::vec2(144.0, 26.0));
+                    if ui.add_enabled(has_cards, clear_btn).clicked() {
+                        omnicron.clear_holograms();
+                    }
+                });
+
+                if !omnicron.cards.is_empty() {
+                    ui.add_space(4.0);
+                    let card_refs: Vec<(usize, String)> = omnicron
+                        .cards
+                        .iter()
+                        .map(|c| {
+                            let snippet: String = c.summary.chars().take(120).collect();
+                            let tip = if snippet.is_empty() {
+                                format!("[{}] {} ({})", c.id, c.title, c.source_label)
+                            } else {
+                                format!("[{}] {} ({})\n{}", c.id, c.title, c.source_label, snippet)
+                            };
+                            (c.index, tip)
+                        })
+                        .collect();
+                    let mut focus_click: Option<usize> = None;
+                    let mut unfocus_click = false;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(
+                            egui::RichText::new("Focus")
+                                .monospace()
+                                .size(10.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        for (idx, tip) in &card_refs {
+                            let is_focused = omnicron.focused_index == Some(*idx);
+                            let btn = egui::Button::new(
+                                egui::RichText::new(format!("#{idx}"))
+                                    .monospace()
+                                    .strong()
+                                    .size(10.5)
+                                    .color(if is_focused { GROUND } else { TEXT_PRIMARY }),
+                            )
+                            .fill(if is_focused { ACCENT_EMERALD } else { GROUND })
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if is_focused { ACCENT_EMERALD } else { BORDER },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(2))
+                            .min_size(egui::vec2(30.0, 20.0));
+                            if ui.add(btn).on_hover_text(tip).clicked() {
+                                if is_focused {
+                                    unfocus_click = true;
+                                } else {
+                                    focus_click = Some(*idx);
+                                }
+                            }
+                        }
+                        if omnicron.focused_index.is_some() {
+                            let orbit_btn = egui::Button::new(
+                                egui::RichText::new("Orbit")
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(ACCENT_GOLD),
+                            )
+                            .fill(GROUND)
+                            .stroke(egui::Stroke::new(1.0, BORDER))
+                            .corner_radius(egui::CornerRadius::same(2))
+                            .min_size(egui::vec2(44.0, 20.0));
+                            if ui.add(orbit_btn).clicked() {
+                                unfocus_click = true;
+                            }
+                        }
+                    });
+                    if unfocus_click {
+                        omnicron.unfocus_card();
+                    } else if let Some(idx) = focus_click {
+                        let _ = omnicron.focus_card(idx);
+                    }
+                }
+
+                ui.add_space(6.0);
                 ui.separator();
+
+                let mut zoom_val = holo.target_zoom;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Zoom (Wheel / + -)")
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{zoom_val:.2}x"))
+                                .monospace()
+                                .strong()
+                                .size(11.5)
+                                .color(ACCENT_EMERALD),
+                        );
+                    });
+                });
+                let zoom_slider =
+                    egui::Slider::new(&mut zoom_val, ZOOM_MIN..=ZOOM_MAX).show_value(false);
+                if ui.add_sized([330.0, 18.0], zoom_slider).changed() {
+                    holo.set_zoom(zoom_val);
+                }
 
                 let mut explode_pct = (holo.target_explode * 100.0).round() as i32;
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Explode Assembly")
+                        egui::RichText::new("Explode (Shift+Wheel)")
                             .monospace()
-                            .size(12.0)
+                            .size(11.5)
                             .color(TEXT_SECONDARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -711,13 +1309,13 @@ fn render_hud_system(
                             egui::RichText::new(format!("{explode_pct}%"))
                                 .monospace()
                                 .strong()
-                                .size(12.0)
+                                .size(11.5)
                                 .color(ACCENT_GOLD),
                         );
                     });
                 });
                 let slider = egui::Slider::new(&mut explode_pct, 0..=100).show_value(false);
-                if ui.add_sized([330.0, 20.0], slider).changed() {
+                if ui.add_sized([330.0, 18.0], slider).changed() {
                     holo.set_explode(explode_pct as f32 / 100.0);
                 }
 
@@ -748,6 +1346,48 @@ fn render_hud_system(
                         }
                     });
                 });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("3D Hand Control")
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let enabled = vision.spatial_control_enabled;
+                        let label = if enabled {
+                            "Spatial Hand: On"
+                        } else {
+                            "Spatial Hand: Off"
+                        };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label)
+                                .monospace()
+                                .strong()
+                                .size(11.0)
+                                .color(if enabled { GROUND } else { TEXT_SECONDARY }),
+                        )
+                        .fill(if enabled { ACCENT_EMERALD } else { GROUND })
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if enabled { ACCENT_EMERALD } else { BORDER },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(2))
+                        .min_size(egui::vec2(138.0, 22.0));
+                        let resp = ui.add(btn).on_hover_text(
+                            "Fist drag = Orbit | Pinch in/out = Zoom | Swipe = Next/Prev Holo",
+                        );
+                        if resp.clicked() {
+                            vision.spatial_control_enabled = !vision.spatial_control_enabled;
+                            if !vision.spatial_control_enabled {
+                                vision.reset_spatial_gesture();
+                            }
+                        }
+                    });
+                });
+                ui.add_space(2.0);
 
                 ui.horizontal(|ui| {
                     ui.label(
@@ -837,7 +1477,7 @@ fn render_hud_system(
                         } else if let Some(name) = &vision.custom_gesture_label {
                             format!("MATCH: {name}")
                         } else {
-                            "Cosine >= 0.92".to_string()
+                            format!("Precision >= {:.0}%", PRECISION_TRIGGER_THRESHOLD)
                         };
                         let hint_color = if vision.is_recording_gesture() {
                             ACCENT_GOLD

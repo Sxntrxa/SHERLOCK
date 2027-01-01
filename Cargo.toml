@@ -5,12 +5,14 @@ edition = "2021"
 description = "SHERLOCK pure native Linux 3D hologram and WATSON core desktop application"
 
 [dependencies]
+ab_glyph = "0.2"
 base64 = "0.23"
 bevy = { version = "0.20", default-features = false, features = ["3d", "ui"] }
 bevy_egui = { version = "0.43", default-features = false, features = ["default_fonts", "render", "bevy_ui", "picking", "manage_clipboard"] }
 cpal = "0.17"
 linux-video = "0.1"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
+png = "0.18"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
