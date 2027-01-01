@@ -34,12 +34,16 @@ pub const YUNET_FILE: &str = "face_detection_yunet_2023mar.onnx";
 pub const PALM_FILE: &str = "palm_detection_mediapipe_2023feb.onnx";
 pub const HANDPOSE_FILE: &str = "handpose_estimation_mediapipe_2023feb.onnx";
 
+pub const ROI_MARGIN_RATIO: f32 = 0.35;
+pub const FACE_DETECT_INTERVAL: u64 = 4;
+
 const PALM_INPUT_SIZE: usize = 192;
 const HAND_INPUT_SIZE: usize = 224;
 const PALM_SCORE_THRESHOLD: f32 = 0.50;
 const PALM_NMS_THRESHOLD: f32 = 0.30;
 const HAND_CONF_THRESHOLD: f32 = 0.55;
 const FACE_SCORE_THRESHOLD: f32 = 0.60;
+const PALM_REDISCOVER_INTERVAL: u32 = 15;
 
 #[derive(Debug, Clone, Copy)]
 pub struct FaceOverlay {
@@ -63,6 +67,158 @@ struct PalmDetection {
     score: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HandRoi {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub crop_side: f32,
+    pub angle: f32,
+}
+
+impl HandRoi {
+    fn from_palm(palm: &PalmDetection) -> Self {
+        // Align palm upright using wrist base (0) -> middle finger MCP (2), matching mp_handpose.py.
+        let p0 = Vec2::from_array(palm.landmarks[0]);
+        let p2 = Vec2::from_array(palm.landmarks[2]);
+        let mut angle = std::f32::consts::FRAC_PI_2 - (-(p2.y - p0.y)).atan2(p2.x - p0.x);
+        angle -= std::f32::consts::TAU
+            * ((angle + std::f32::consts::PI) / std::f32::consts::TAU).floor();
+
+        let palm_cx = (palm.bbox[0] + palm.bbox[2]) * 0.5;
+        let palm_cy = (palm.bbox[1] + palm.bbox[3]) * 0.5;
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+
+        let mut min_rx = f32::MAX;
+        let mut min_ry = f32::MAX;
+        let mut max_rx = f32::MIN;
+        let mut max_ry = f32::MIN;
+
+        for pt in &palm.landmarks {
+            let dx = pt[0] - palm_cx;
+            let dy = pt[1] - palm_cy;
+            let rx = dx * cos_a + dy * sin_a;
+            let ry = -dx * sin_a + dy * cos_a;
+            min_rx = min_rx.min(rx);
+            min_ry = min_ry.min(ry);
+            max_rx = max_rx.max(rx);
+            max_ry = max_ry.max(ry);
+        }
+
+        let box_w = (max_rx - min_rx).max(16.0);
+        let box_h = (max_ry - min_ry).max(16.0);
+        let rot_cx = (min_rx + max_rx) * 0.5;
+        let rot_cy = (min_ry + max_ry) * 0.5 - 0.4 * box_h;
+        let crop_side = (box_w.max(box_h) * 3.0).max(48.0);
+
+        Self {
+            center_x: palm_cx + rot_cx * cos_a - rot_cy * sin_a,
+            center_y: palm_cy + rot_cx * sin_a + rot_cy * cos_a,
+            crop_side,
+            angle,
+        }
+    }
+
+    /// Derives a rotated next-frame ROI from 21 normalized hand landmarks, expanding each side
+    /// by `margin_ratio` (e.g. `0.35` -> `1.70x` total crop side). Returns `None` if the hand
+    /// exits frame bounds or collapses, forcing an immediate full-frame palm detector fallback.
+    pub fn from_landmarks(
+        landmarks: &[[f32; 2]; 21],
+        width: usize,
+        height: usize,
+        margin_ratio: f32,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let w_f = width as f32;
+        let h_f = height as f32;
+
+        let mut mean_x = 0.0f32;
+        let mut mean_y = 0.0f32;
+        let mut edge_clipped = 0usize;
+        for pt in landmarks {
+            if !pt[0].is_finite() || !pt[1].is_finite() {
+                return None;
+            }
+            mean_x += pt[0];
+            mean_y += pt[1];
+            if pt[0] <= 0.005 || pt[0] >= 0.995 || pt[1] <= 0.005 || pt[1] >= 0.995 {
+                edge_clipped += 1;
+            }
+        }
+        mean_x /= 21.0;
+        mean_y /= 21.0;
+
+        if !(0.03..=0.97).contains(&mean_x) || !(0.03..=0.97).contains(&mean_y) || edge_clipped > 6
+        {
+            return None;
+        }
+
+        let p0 = Vec2::new(landmarks[0][0] * w_f, landmarks[0][1] * h_f);
+        let p9 = Vec2::new(landmarks[9][0] * w_f, landmarks[9][1] * h_f);
+        let mut angle = if (p9 - p0).length_squared() >= 4.0 {
+            std::f32::consts::FRAC_PI_2 - (-(p9.y - p0.y)).atan2(p9.x - p0.x)
+        } else {
+            0.0
+        };
+        angle -= std::f32::consts::TAU
+            * ((angle + std::f32::consts::PI) / std::f32::consts::TAU).floor();
+
+        let px_mean = mean_x * w_f;
+        let py_mean = mean_y * h_f;
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+
+        let mut min_rx = f32::MAX;
+        let mut min_ry = f32::MAX;
+        let mut max_rx = f32::MIN;
+        let mut max_ry = f32::MIN;
+
+        for pt in landmarks {
+            let dx = pt[0] * w_f - px_mean;
+            let dy = pt[1] * h_f - py_mean;
+            let rx = dx * cos_a + dy * sin_a;
+            let ry = -dx * sin_a + dy * cos_a;
+            min_rx = min_rx.min(rx);
+            min_ry = min_ry.min(ry);
+            max_rx = max_rx.max(rx);
+            max_ry = max_ry.max(ry);
+        }
+
+        let box_w = max_rx - min_rx;
+        let box_h = max_ry - min_ry;
+        if box_w.max(box_h) < 4.0 {
+            return None;
+        }
+
+        let rot_cx = (min_rx + max_rx) * 0.5;
+        let rot_cy = (min_ry + max_ry) * 0.5;
+        let center_x = px_mean + rot_cx * cos_a - rot_cy * sin_a;
+        let center_y = py_mean + rot_cx * sin_a + rot_cy * cos_a;
+        if center_x < 0.0 || center_x > w_f || center_y < 0.0 || center_y > h_f {
+            return None;
+        }
+
+        let expansion = 1.0 + 2.0 * margin_ratio.max(0.0);
+        let crop_side = (box_w.max(box_h) * expansion).clamp(56.0, w_f.max(h_f));
+
+        Some(Self {
+            center_x,
+            center_y,
+            crop_side,
+            angle,
+        })
+    }
+
+    fn overlaps(&self, other: &Self, factor: f32) -> bool {
+        let dx = self.center_x - other.center_x;
+        let dy = self.center_y - other.center_y;
+        let min_dist = self.crop_side.min(other.crop_side) * factor;
+        dx * dx + dy * dy < min_dist * min_dist
+    }
+}
+
 pub struct OnnxVisionPipeline {
     _env: Environment,
     face_session: Option<Session>,
@@ -74,6 +230,12 @@ pub struct OnnxVisionPipeline {
     face_buf: Vec<f32>,
     palm_buf: Vec<f32>,
     hand_buf: Vec<f32>,
+    frame_index: u64,
+    cached_face: Option<FaceOverlay>,
+    cached_head_offset: Option<Vec3>,
+    tracked_rois: Vec<HandRoi>,
+    roi_frames_since_palm: u32,
+    last_dims: (usize, usize),
 }
 
 impl OnnxVisionPipeline {
@@ -135,6 +297,12 @@ impl OnnxVisionPipeline {
             face_buf: vec![0.0; 3 * face_input_w * face_input_h],
             palm_buf: vec![0.0; PALM_INPUT_SIZE * PALM_INPUT_SIZE * 3],
             hand_buf: vec![0.0; HAND_INPUT_SIZE * HAND_INPUT_SIZE * 3],
+            frame_index: 0,
+            cached_face: None,
+            cached_head_offset: None,
+            tracked_rois: Vec::with_capacity(2),
+            roi_frames_since_palm: 0,
+            last_dims: (0, 0),
         })
     }
 
@@ -147,11 +315,26 @@ impl OnnxVisionPipeline {
     }
 
     pub fn infer(&mut self, rgba: &[u8], width: usize, height: usize) -> OnnxInferenceOutput {
-        let (face, head_offset) = self.run_face(rgba, width, height);
+        if self.last_dims != (width, height) {
+            self.last_dims = (width, height);
+            self.tracked_rois.clear();
+            self.roi_frames_since_palm = 0;
+            self.cached_face = None;
+            self.cached_head_offset = None;
+            self.frame_index = 0;
+        }
+
+        if self.frame_index % FACE_DETECT_INTERVAL == 0 {
+            let (face, head_offset) = self.run_face(rgba, width, height);
+            self.cached_face = face;
+            self.cached_head_offset = head_offset;
+        }
+        self.frame_index = self.frame_index.wrapping_add(1);
+
         let hands = self.run_hands(rgba, width, height);
         OnnxInferenceOutput {
-            face,
-            head_offset,
+            face: self.cached_face,
+            head_offset: self.cached_head_offset,
             hands,
         }
     }
@@ -362,13 +545,77 @@ impl OnnxVisionPipeline {
             return Vec::new();
         }
 
+        if !self.tracked_rois.is_empty() {
+            self.roi_frames_since_palm = self.roi_frames_since_palm.saturating_add(1);
+            let current_rois = std::mem::take(&mut self.tracked_rois);
+            let mut results = Vec::with_capacity(2);
+            let mut next_rois: Vec<HandRoi> = Vec::with_capacity(2);
+
+            for roi in current_rois {
+                if let Some(lm) = self.estimate_handpose_roi(rgba, width, height, &roi) {
+                    if let Some(next_roi) =
+                        HandRoi::from_landmarks(&lm, width, height, ROI_MARGIN_RATIO)
+                    {
+                        if !next_rois.iter().any(|existing| existing.overlaps(&next_roi, 0.35)) {
+                            next_rois.push(next_roi);
+                            results.push(lm);
+                        }
+                    }
+                }
+            }
+
+            // Periodic 2nd-hand discovery when tracking 1 hand so 2-Hand Explode stays responsive
+            // without risking flicker on the already-locked primary hand.
+            if next_rois.len() == 1 && self.roi_frames_since_palm >= PALM_REDISCOVER_INTERVAL {
+                self.roi_frames_since_palm = 0;
+                let primary_roi = next_rois[0];
+                let palms = self.detect_palms(rgba, width, height);
+                for palm in palms.into_iter().take(2) {
+                    let candidate_roi = HandRoi::from_palm(&palm);
+                    if primary_roi.overlaps(&candidate_roi, 0.45) {
+                        continue;
+                    }
+                    if let Some(lm) =
+                        self.estimate_handpose_roi(rgba, width, height, &candidate_roi)
+                    {
+                        if let Some(next_roi) =
+                            HandRoi::from_landmarks(&lm, width, height, ROI_MARGIN_RATIO)
+                        {
+                            if !primary_roi.overlaps(&next_roi, 0.35) {
+                                next_rois.push(next_roi);
+                                results.push(lm);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !next_rois.is_empty() {
+                self.tracked_rois = next_rois;
+                return results;
+            }
+            // All tracked ROIs dropped (low confidence or exited bounds): fall back to full-frame palm detector.
+        }
+
+        self.roi_frames_since_palm = 0;
         let palms = self.detect_palms(rgba, width, height);
         let mut results = Vec::with_capacity(palms.len());
+        let mut next_rois: Vec<HandRoi> = Vec::with_capacity(palms.len());
         for palm in palms.into_iter().take(2) {
-            if let Some(lm) = self.estimate_handpose(rgba, width, height, &palm) {
+            let roi = HandRoi::from_palm(&palm);
+            if let Some(lm) = self.estimate_handpose_roi(rgba, width, height, &roi) {
+                if let Some(next_roi) =
+                    HandRoi::from_landmarks(&lm, width, height, ROI_MARGIN_RATIO)
+                {
+                    if !next_rois.iter().any(|existing| existing.overlaps(&next_roi, 0.35)) {
+                        next_rois.push(next_roi);
+                    }
+                }
                 results.push(lm);
             }
         }
+        self.tracked_rois = next_rois;
         results
     }
 
@@ -459,59 +706,34 @@ impl OnnxVisionPipeline {
         nms_palms(candidates, PALM_NMS_THRESHOLD, 2)
     }
 
-    fn estimate_handpose(
+    fn estimate_handpose_roi(
         &mut self,
         rgba: &[u8],
         width: usize,
         height: usize,
-        palm: &PalmDetection,
+        roi: &HandRoi,
     ) -> Option<[[f32; 2]; 21]> {
         let session = self.hand_session.as_mut()?;
 
-        // Align palm upright using wrist base (0) -> middle finger MCP (2), matching mp_handpose.py.
-        let p0 = Vec2::from_array(palm.landmarks[0]);
-        let p2 = Vec2::from_array(palm.landmarks[2]);
-        let mut angle = std::f32::consts::FRAC_PI_2 - (-(p2.y - p0.y)).atan2(p2.x - p0.x);
-        angle -= std::f32::consts::TAU * ((angle + std::f32::consts::PI) / std::f32::consts::TAU).floor();
-
-        let palm_cx = (palm.bbox[0] + palm.bbox[2]) * 0.5;
-        let palm_cy = (palm.bbox[1] + palm.bbox[3]) * 0.5;
-        let cos_a = angle.cos();
-        let sin_a = angle.sin();
-
-        let mut min_rx = f32::MAX;
-        let mut min_ry = f32::MAX;
-        let mut max_rx = f32::MIN;
-        let mut max_ry = f32::MIN;
-
-        for pt in &palm.landmarks {
-            let dx = pt[0] - palm_cx;
-            let dy = pt[1] - palm_cy;
-            let rx = dx * cos_a + dy * sin_a;
-            let ry = -dx * sin_a + dy * cos_a;
-            min_rx = min_rx.min(rx);
-            min_ry = min_ry.min(ry);
-            max_rx = max_rx.max(rx);
-            max_ry = max_ry.max(ry);
-        }
-
-        let box_w = (max_rx - min_rx).max(16.0);
-        let box_h = (max_ry - min_ry).max(16.0);
-        let rot_cx = (min_rx + max_rx) * 0.5;
-        let rot_cy = (min_ry + max_ry) * 0.5 - 0.4 * box_h;
-        let crop_side = (box_w.max(box_h) * 3.0).max(48.0);
+        let cos_a = roi.angle.cos();
+        let sin_a = roi.angle.sin();
+        let crop_side = roi.crop_side;
         let half_crop = crop_side * 0.5;
-
         let in_f = HAND_INPUT_SIZE as f32;
+
         for y in 0..HAND_INPUT_SIZE {
-            let ry = rot_cy - half_crop + ((y as f32 + 0.5) / in_f) * crop_side;
+            let ry = -half_crop + ((y as f32 + 0.5) / in_f) * crop_side;
             for x in 0..HAND_INPUT_SIZE {
-                let rx = rot_cx - half_crop + ((x as f32 + 0.5) / in_f) * crop_side;
-                let src_x = palm_cx + rx * cos_a - ry * sin_a;
-                let src_y = palm_cy + rx * sin_a + ry * cos_a;
+                let rx = -half_crop + ((x as f32 + 0.5) / in_f) * crop_side;
+                let src_x = roi.center_x + rx * cos_a - ry * sin_a;
+                let src_y = roi.center_y + rx * sin_a + ry * cos_a;
 
                 let idx = (y * HAND_INPUT_SIZE + x) * 3;
-                if src_x >= 0.0 && src_x < (width - 1) as f32 && src_y >= 0.0 && src_y < (height - 1) as f32 {
+                if src_x >= 0.0
+                    && src_x < (width - 1) as f32
+                    && src_y >= 0.0
+                    && src_y < (height - 1) as f32
+                {
                     let [r, g, b] = sample_rgb_bilinear(rgba, width, height, src_x, src_y);
                     self.hand_buf[idx] = r / 255.0;
                     self.hand_buf[idx + 1] = g / 255.0;
@@ -543,10 +765,10 @@ impl OnnxVisionPipeline {
         let mut normalized = [[0.0f32; 2]; 21];
         let scale = crop_side / in_f;
         for i in 0..21 {
-            let lx = (lm_data[i * 3] - in_f * 0.5) * scale + rot_cx;
-            let ly = (lm_data[i * 3 + 1] - in_f * 0.5) * scale + rot_cy;
-            let orig_x = palm_cx + lx * cos_a - ly * sin_a;
-            let orig_y = palm_cy + lx * sin_a + ly * cos_a;
+            let lx = (lm_data[i * 3] - in_f * 0.5) * scale;
+            let ly = (lm_data[i * 3 + 1] - in_f * 0.5) * scale;
+            let orig_x = roi.center_x + lx * cos_a - ly * sin_a;
+            let orig_y = roi.center_y + lx * sin_a + ly * cos_a;
             normalized[i] = [
                 (orig_x / width as f32).clamp(0.0, 1.0),
                 (orig_y / height as f32).clamp(0.0, 1.0),
@@ -1179,6 +1401,57 @@ mod tests {
             pt[1] = 1.0 - pt[1];
         }
         assert!(!is_upright_hand_21(&downward, aspect));
+    }
+
+    #[test]
+    fn hand_roi_expands_35_percent_margin_and_falls_back_when_clipped() {
+        // Upright hand in 640x360: wrist at (320, 270), fingertips at (320, 150) -> height = 120px, width = 80px.
+        let mut hand = [[0.50f32, 0.75]; 21];
+        let x_offsets = [-40.0f32, -20.0, 0.0, 20.0, 40.0];
+        for f in 0..5 {
+            let base = 1 + f * 4;
+            for j in 0..4 {
+                let px = 320.0 + x_offsets[f];
+                let py = 240.0 - j as f32 * 30.0;
+                hand[base + j] = [px / 640.0, py / 360.0];
+            }
+        }
+        // Wrist at (320, 270), middle MCP (index 9) at (320, 240) -> angle = 0 rad.
+        hand[0] = [320.0 / 640.0, 270.0 / 360.0];
+
+        let roi = HandRoi::from_landmarks(&hand, 640, 360, ROI_MARGIN_RATIO)
+            .expect("centered hand produces valid ROI");
+        assert!(roi.angle.abs() < 1e-4, "upright hand angle should be ~0");
+        assert!((roi.center_x - 320.0).abs() < 1.0);
+        assert!((roi.center_y - 210.0).abs() < 1.0);
+        // Bounding box height is 270 - 150 = 120px; +35% margin per side = 1.70 * 120 = 204px.
+        assert!((roi.crop_side - 120.0 * 1.70).abs() < 1.0);
+
+        // Tilted 90 degrees clockwise (wrist -> middle MCP points right): angle should track rotation.
+        let mut tilted = [[0.0f32; 2]; 21];
+        for i in 0..21 {
+            let dx = hand[i][0] * 640.0 - 320.0;
+            let dy = hand[i][1] * 360.0 - 210.0;
+            tilted[i] = [(320.0 - dy) / 640.0, (210.0 + dx) / 360.0];
+        }
+        let tilted_roi = HandRoi::from_landmarks(&tilted, 640, 360, ROI_MARGIN_RATIO)
+            .expect("rotated hand produces valid ROI");
+        assert!((tilted_roi.angle.abs() - std::f32::consts::FRAC_PI_2).abs() < 0.05);
+        assert!((tilted_roi.crop_side - 120.0 * 1.70).abs() < 1.5);
+
+        // Hand pushed out to the left frame edge must return None to trigger palm_detector fallback.
+        let mut edge_clipped = hand;
+        for pt in &mut edge_clipped {
+            pt[0] = (pt[0] - 0.48).clamp(0.0, 1.0);
+        }
+        assert!(
+            HandRoi::from_landmarks(&edge_clipped, 640, 360, ROI_MARGIN_RATIO).is_none(),
+            "edge-clipped hand must fall back to full-frame palm detection"
+        );
+
+        // Degenerate zero-size hand must also return None.
+        let collapsed = [[0.50f32, 0.50]; 21];
+        assert!(HandRoi::from_landmarks(&collapsed, 640, 360, ROI_MARGIN_RATIO).is_none());
     }
 
     #[test]

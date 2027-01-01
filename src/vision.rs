@@ -39,7 +39,22 @@ pub const SWIPE_MIN_VELOCITY: f32 = 0.45;
 pub const SWIPE_HORIZONTAL_RATIO: f32 = 1.35;
 
 pub const CUSTOM_GESTURE_RECORD_SECS: f32 = 2.0;
-pub const CUSTOM_GESTURE_HOLD_SECS: f32 = 0.6;
+pub const CUSTOM_GESTURE_HOLD_SECS: f32 = 0.35;
+
+pub const FAST_SWIPE_W: usize = 160;
+pub const FAST_SWIPE_H: usize = 90;
+const FAST_SWIPE_BLOCK_COLS: usize = 16;
+const FAST_SWIPE_BLOCK_ROWS: usize = 9;
+const FAST_SWIPE_BLOCK_W: usize = FAST_SWIPE_W / FAST_SWIPE_BLOCK_COLS;
+const FAST_SWIPE_BLOCK_H: usize = FAST_SWIPE_H / FAST_SWIPE_BLOCK_ROWS;
+const FAST_SWIPE_BLOCK_DIFF_THRESH: u32 = 24;
+const FAST_SWIPE_MIN_ACTIVE_BLOCKS: usize = 4;
+const FAST_SWIPE_MAX_ACTIVE_BLOCKS: usize = 79;
+const FAST_SWIPE_WINDOW_SECS: f32 = 0.25;
+const FAST_SWIPE_MIN_DISPLACEMENT: f32 = 0.16;
+const FAST_SWIPE_MIN_VELOCITY: f32 = 0.85;
+const FAST_SWIPE_HORIZONTAL_RATIO: f32 = 1.65;
+const FAST_SWIPE_DROPOUT_SECS: f32 = 0.12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -451,6 +466,304 @@ pub struct GestureDelta {
     pub span_overlay: Option<SpanOverlay>,
 }
 
+/// Pure-Rust adaptive Casiez One-Euro low-pass filter: steady at rest, low latency on fast motion.
+#[derive(Debug, Clone, Copy)]
+pub struct OneEuroFilter1D {
+    min_cutoff: f32,
+    beta: f32,
+    d_cutoff: f32,
+    x_hat: Option<f32>,
+    dx_hat: f32,
+}
+
+impl OneEuroFilter1D {
+    pub fn new(min_cutoff: f32, beta: f32, d_cutoff: f32) -> Self {
+        Self {
+            min_cutoff: min_cutoff.max(0.01),
+            beta: beta.max(0.0),
+            d_cutoff: d_cutoff.max(0.01),
+            x_hat: None,
+            dx_hat: 0.0,
+        }
+    }
+
+    pub fn from_smoothing(smoothing: f32) -> Self {
+        let s = smoothing.clamp(0.05, 0.85);
+        Self::new(0.8 + s * 2.4, 1.5 + s * 18.0, 2.0)
+    }
+
+    pub fn set_smoothing(&mut self, smoothing: f32) {
+        let s = smoothing.clamp(0.05, 0.85);
+        self.min_cutoff = 0.8 + s * 2.4;
+        self.beta = 1.5 + s * 18.0;
+    }
+
+    pub fn reset(&mut self) {
+        self.x_hat = None;
+        self.dx_hat = 0.0;
+    }
+
+    pub fn reset_to(&mut self, value: f32) {
+        self.x_hat = Some(value);
+        self.dx_hat = 0.0;
+    }
+
+    #[inline]
+    fn alpha(dt: f32, cutoff: f32) -> f32 {
+        let r = std::f32::consts::TAU * cutoff * dt;
+        (r / (r + 1.0)).clamp(0.0, 1.0)
+    }
+
+    pub fn filter(&mut self, value: f32, dt_secs: f32) -> f32 {
+        let dt = dt_secs.clamp(0.001, 0.5);
+        let Some(prev_x) = self.x_hat else {
+            self.x_hat = Some(value);
+            self.dx_hat = 0.0;
+            return value;
+        };
+
+        let dx = (value - prev_x) / dt;
+        let a_d = Self::alpha(dt, self.d_cutoff);
+        let edx = a_d * dx + (1.0 - a_d) * self.dx_hat;
+        self.dx_hat = edx;
+
+        let cutoff = self.min_cutoff + self.beta * edx.abs();
+        let a = Self::alpha(dt, cutoff);
+        let filtered = a * value + (1.0 - a) * prev_x;
+        self.x_hat = Some(filtered);
+        filtered
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OneEuroFilter2D {
+    x: OneEuroFilter1D,
+    y: OneEuroFilter1D,
+}
+
+impl OneEuroFilter2D {
+    pub fn from_smoothing(smoothing: f32) -> Self {
+        Self {
+            x: OneEuroFilter1D::from_smoothing(smoothing),
+            y: OneEuroFilter1D::from_smoothing(smoothing),
+        }
+    }
+
+    pub fn set_smoothing(&mut self, smoothing: f32) {
+        self.x.set_smoothing(smoothing);
+        self.y.set_smoothing(smoothing);
+    }
+
+    pub fn reset(&mut self) {
+        self.x.reset();
+        self.y.reset();
+    }
+
+    pub fn reset_to(&mut self, value: Vec2) {
+        self.x.reset_to(value.x);
+        self.y.reset_to(value.y);
+    }
+
+    pub fn filter(&mut self, value: Vec2, dt_secs: f32) -> Vec2 {
+        Vec2::new(
+            self.x.filter(value.x, dt_secs),
+            self.y.filter(value.y, dt_secs),
+        )
+    }
+}
+
+/// 30 FPS pure-Rust optical swipe fast-path running on `v4l2_capture_worker` via 160x90 grayscale
+/// block-motion centroid tracking. Fires immediately on rapid slaps without ONNX blur dropouts.
+#[derive(Debug, Clone)]
+pub struct FastOpticalSwipeDetector {
+    prev_luma: Vec<u8>,
+    curr_luma: Vec<u8>,
+    has_prev: bool,
+    trail: VecDeque<(Vec2, f32)>,
+    missing_secs: f32,
+    cooldown_secs: f32,
+}
+
+impl Default for FastOpticalSwipeDetector {
+    fn default() -> Self {
+        Self {
+            prev_luma: vec![0u8; FAST_SWIPE_W * FAST_SWIPE_H],
+            curr_luma: vec![0u8; FAST_SWIPE_W * FAST_SWIPE_H],
+            has_prev: false,
+            trail: VecDeque::with_capacity(10),
+            missing_secs: 0.0,
+            cooldown_secs: 0.0,
+        }
+    }
+}
+
+impl FastOpticalSwipeDetector {
+    pub fn reset(&mut self) {
+        self.has_prev = false;
+        self.trail.clear();
+        self.missing_secs = 0.0;
+    }
+
+    pub fn tick_disarmed(&mut self, dt_secs: f32) {
+        self.cooldown_secs = (self.cooldown_secs - dt_secs.max(0.0)).max(0.0);
+        self.reset();
+    }
+
+    pub fn update_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        dt_secs: f32,
+    ) -> Option<SwipeDirection> {
+        if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+            return None;
+        }
+        let dt = dt_secs.clamp(0.004, 0.25);
+        self.cooldown_secs = (self.cooldown_secs - dt).max(0.0);
+
+        for y in 0..FAST_SWIPE_H {
+            let sy = (y * height) / FAST_SWIPE_H;
+            let row_src = sy * width * 4;
+            let row_dst = y * FAST_SWIPE_W;
+            for x in 0..FAST_SWIPE_W {
+                let sx = (x * width) / FAST_SWIPE_W;
+                let si = row_src + sx * 4;
+                let r = rgba[si] as u32;
+                let g = rgba[si + 1] as u32;
+                let b = rgba[si + 2] as u32;
+                self.curr_luma[row_dst + x] = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
+            }
+        }
+
+        if !self.has_prev {
+            std::mem::swap(&mut self.prev_luma, &mut self.curr_luma);
+            self.has_prev = true;
+            return None;
+        }
+
+        let mut active_blocks = 0usize;
+        let mut sum_w = 0.0f32;
+        let mut sum_wx = 0.0f32;
+        let mut sum_wy = 0.0f32;
+        let block_sad_thresh =
+            FAST_SWIPE_BLOCK_DIFF_THRESH * (FAST_SWIPE_BLOCK_W * FAST_SWIPE_BLOCK_H) as u32;
+        let block_area = (FAST_SWIPE_BLOCK_W * FAST_SWIPE_BLOCK_H) as f32;
+
+        for by in 0..FAST_SWIPE_BLOCK_ROWS {
+            let y0 = by * FAST_SWIPE_BLOCK_H;
+            for bx in 0..FAST_SWIPE_BLOCK_COLS {
+                let x0 = bx * FAST_SWIPE_BLOCK_W;
+                let mut sad = 0u32;
+                for dy in 0..FAST_SWIPE_BLOCK_H {
+                    let row = (y0 + dy) * FAST_SWIPE_W + x0;
+                    for dx in 0..FAST_SWIPE_BLOCK_W {
+                        let i = row + dx;
+                        sad += self.curr_luma[i].abs_diff(self.prev_luma[i]) as u32;
+                    }
+                }
+                if sad >= block_sad_thresh {
+                    active_blocks += 1;
+                    let w = (sad - block_sad_thresh) as f32 / block_area + 1.0;
+                    sum_w += w;
+                    sum_wx += ((bx as f32 + 0.5) / FAST_SWIPE_BLOCK_COLS as f32) * w;
+                    sum_wy += ((by as f32 + 0.5) / FAST_SWIPE_BLOCK_ROWS as f32) * w;
+                }
+            }
+        }
+
+        std::mem::swap(&mut self.prev_luma, &mut self.curr_luma);
+
+        if self.cooldown_secs > 0.0 {
+            self.trail.clear();
+            self.missing_secs = 0.0;
+            return None;
+        }
+
+        // Reject global exposure / lighting flashes (> 55% frame moving at once).
+        if active_blocks > FAST_SWIPE_MAX_ACTIVE_BLOCKS {
+            self.trail.clear();
+            self.missing_secs = 0.0;
+            return None;
+        }
+
+        // Ignore stationary scenes or tiny background noise (< 4 active blocks).
+        if active_blocks < FAST_SWIPE_MIN_ACTIVE_BLOCKS || sum_w <= 1e-4 {
+            if !self.trail.is_empty() {
+                self.missing_secs += dt;
+                if self.missing_secs > FAST_SWIPE_DROPOUT_SECS {
+                    self.trail.clear();
+                    self.missing_secs = 0.0;
+                }
+            }
+            return None;
+        }
+
+        let centroid = Vec2::new(sum_wx / sum_w, sum_wy / sum_w);
+        let interval_dt = (dt + self.missing_secs).max(0.008);
+        self.missing_secs = 0.0;
+        self.trail.push_back((centroid, interval_dt));
+
+        while self.trail.len() > 2 {
+            let total_window: f32 = self.trail.iter().skip(1).map(|(_, t)| *t).sum();
+            if total_window > FAST_SWIPE_WINDOW_SECS || self.trail.len() > 10 {
+                self.trail.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if self.trail.len() < 3 {
+            return None;
+        }
+
+        let end_idx = self.trail.len() - 1;
+        let end_pos = self.trail[end_idx].0;
+        let mut elapsed = 0.0f32;
+
+        for idx in (0..end_idx).rev() {
+            elapsed += self.trail[idx + 1].1;
+            if elapsed > FAST_SWIPE_WINDOW_SECS {
+                break;
+            }
+            // Require at least 2 intervals (3 centroids) to prevent single-frame appearance spikes.
+            if end_idx - idx < 2 {
+                continue;
+            }
+            let start_pos = self.trail[idx].0;
+            let diff = end_pos - start_pos;
+            let vx = diff.x / elapsed.max(0.016);
+            let horizontal_dominant = diff.x.abs() > diff.y.abs() * FAST_SWIPE_HORIZONTAL_RATIO;
+
+            if diff.x.abs() < FAST_SWIPE_MIN_DISPLACEMENT
+                || vx.abs() < FAST_SWIPE_MIN_VELOCITY
+                || !horizontal_dominant
+            {
+                continue;
+            }
+
+            // Require monotonic horizontal progress across the suffix (reject oscillating noise).
+            let sign = diff.x.signum();
+            let consistent = (idx..end_idx).all(|k| {
+                let step_dx = self.trail[k + 1].0.x - self.trail[k].0.x;
+                step_dx * sign >= -0.02
+            });
+            if consistent {
+                self.cooldown_secs = SWIPE_COOLDOWN_SECS;
+                self.trail.clear();
+                self.missing_secs = 0.0;
+                return Some(if diff.x < 0.0 {
+                    SwipeDirection::Left
+                } else {
+                    SwipeDirection::Right
+                });
+            }
+        }
+
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GestureProcessor {
     smoothed_head: Vec3,
@@ -459,9 +772,10 @@ pub struct GestureProcessor {
     pinch_states: [bool; 2],
     fist_engaged: bool,
     fist_orbit_pos: Option<Vec2>,
+    fist_wrist_filter: OneEuroFilter2D,
     pinch_zoom_baseline_scale: Option<f32>,
     pinch_zoom_baseline_zoom: f32,
-    smoothed_pinch_scale: f32,
+    pinch_scale_filter: OneEuroFilter1D,
     dual_span_baseline: Option<f32>,
     dual_explode_baseline: f32,
     smoothed_span: f32,
@@ -481,9 +795,10 @@ impl Default for GestureProcessor {
             pinch_states: [false, false],
             fist_engaged: false,
             fist_orbit_pos: None,
+            fist_wrist_filter: OneEuroFilter2D::from_smoothing(0.30),
             pinch_zoom_baseline_scale: None,
             pinch_zoom_baseline_zoom: 1.0,
-            smoothed_pinch_scale: 0.0,
+            pinch_scale_filter: OneEuroFilter1D::from_smoothing(0.30),
             dual_span_baseline: None,
             dual_explode_baseline: 0.0,
             smoothed_span: 0.0,
@@ -501,7 +816,9 @@ impl GestureProcessor {
         self.pinch_states = [false, false];
         self.fist_engaged = false;
         self.fist_orbit_pos = None;
+        self.fist_wrist_filter.reset();
         self.pinch_zoom_baseline_scale = None;
+        self.pinch_scale_filter.reset();
         self.dual_span_baseline = None;
         self.swipe_trail.clear();
         self.swipe_missing_secs = 0.0;
@@ -514,12 +831,31 @@ impl GestureProcessor {
         self.pinch_states = [false, false];
         self.fist_engaged = false;
         self.fist_orbit_pos = None;
+        self.fist_wrist_filter.reset();
         self.pinch_zoom_baseline_scale = None;
+        self.pinch_scale_filter.reset();
         self.dual_span_baseline = None;
         self.swipe_trail.clear();
         self.swipe_missing_secs = 0.0;
         self.swipe_banner_secs = 0.0;
         self.last_swipe_gesture = None;
+    }
+
+    pub fn is_swipe_on_cooldown(&self) -> bool {
+        self.swipe_cooldown_secs > 0.0
+    }
+
+    pub fn notify_external_swipe(&mut self, dir: SwipeDirection) -> ActiveGesture {
+        let gesture = match dir {
+            SwipeDirection::Left => ActiveGesture::SwipeNext,
+            SwipeDirection::Right => ActiveGesture::SwipePrev,
+        };
+        self.swipe_cooldown_secs = SWIPE_COOLDOWN_SECS;
+        self.swipe_banner_secs = SWIPE_BANNER_SECS;
+        self.last_swipe_gesture = Some(gesture);
+        self.swipe_trail.clear();
+        self.swipe_missing_secs = 0.0;
+        gesture
     }
 
     fn note_swipe_dropout(&mut self, dt: f32) {
@@ -566,6 +902,8 @@ impl GestureProcessor {
 
         let alpha = smoothing.clamp(0.05, 0.85);
         let head_alpha = (alpha * 0.8).clamp(0.05, 0.75);
+        self.fist_wrist_filter.set_smoothing(alpha);
+        self.pinch_scale_filter.set_smoothing(alpha);
 
         if let Some(raw_head) = frame.head_offset {
             self.last_raw_head = Some(raw_head);
@@ -578,7 +916,9 @@ impl GestureProcessor {
             self.pinch_states = [false, false];
             self.fist_engaged = false;
             self.fist_orbit_pos = None;
+            self.fist_wrist_filter.reset();
             self.pinch_zoom_baseline_scale = None;
+            self.pinch_scale_filter.reset();
             self.dual_span_baseline = None;
             // Preserve swipe_trail briefly across <= 150ms motion-blur dropouts during fast slaps.
             if has_hologram_cards && self.swipe_cooldown_secs <= 0.0 {
@@ -642,7 +982,9 @@ impl GestureProcessor {
         if pinched_hands.len() == 2 {
             self.fist_engaged = false;
             self.fist_orbit_pos = None;
+            self.fist_wrist_filter.reset();
             self.pinch_zoom_baseline_scale = None;
+            self.pinch_scale_filter.reset();
             self.swipe_trail.clear();
             self.swipe_missing_secs = 0.0;
             self.swipe_banner_secs = 0.0;
@@ -675,10 +1017,11 @@ impl GestureProcessor {
 
         self.dual_span_baseline = None;
 
-        // Priority 2: Closed fist drag -> smooth 3D Fist Orbit from wrist motion.
+        // Priority 2: Closed fist drag -> One-Euro adaptive 3D Fist Orbit from wrist motion.
         if primary_is_fist {
             self.fist_engaged = true;
             self.pinch_zoom_baseline_scale = None;
+            self.pinch_scale_filter.reset();
             self.swipe_trail.clear();
             self.swipe_missing_secs = 0.0;
             self.swipe_banner_secs = 0.0;
@@ -688,9 +1031,10 @@ impl GestureProcessor {
             match self.fist_orbit_pos {
                 None => {
                     self.fist_orbit_pos = Some(target);
+                    self.fist_wrist_filter.reset_to(target);
                 }
                 Some(prev) => {
-                    let next = prev.lerp(target, alpha);
+                    let next = self.fist_wrist_filter.filter(target, dt);
                     let delta = next - prev;
                     let dist = delta.length();
                     if dist > FIST_ORBIT_DEADZONE {
@@ -707,8 +1051,9 @@ impl GestureProcessor {
 
         self.fist_engaged = false;
         self.fist_orbit_pos = None;
+        self.fist_wrist_filter.reset();
 
-        // Priority 3: Single-hand pinch + depth push/pull -> Pinch-to-Zoom (0.4x - 2.5x).
+        // Priority 3: Single-hand pinch + depth push/pull -> One-Euro Pinch-to-Zoom (0.4x - 2.5x).
         if pinched_hands.len() == 1 {
             self.swipe_trail.clear();
             self.swipe_missing_secs = 0.0;
@@ -719,12 +1064,12 @@ impl GestureProcessor {
             match self.pinch_zoom_baseline_scale {
                 None => {
                     self.pinch_zoom_baseline_scale = Some(raw_scale);
-                    self.smoothed_pinch_scale = raw_scale;
+                    self.pinch_scale_filter.reset_to(raw_scale);
                     self.pinch_zoom_baseline_zoom = current_zoom.clamp(ZOOM_MIN, ZOOM_MAX);
                 }
                 Some(baseline) => {
-                    self.smoothed_pinch_scale += (raw_scale - self.smoothed_pinch_scale) * alpha;
-                    let ratio_delta = (self.smoothed_pinch_scale - baseline) / baseline;
+                    let filtered_scale = self.pinch_scale_filter.filter(raw_scale, dt);
+                    let ratio_delta = (filtered_scale - baseline) / baseline;
                     if ratio_delta.abs() > PINCH_ZOOM_DEADZONE {
                         let effective =
                             ratio_delta.signum() * (ratio_delta.abs() - PINCH_ZOOM_DEADZONE);
@@ -740,6 +1085,7 @@ impl GestureProcessor {
         }
 
         self.pinch_zoom_baseline_scale = None;
+        self.pinch_scale_filter.reset();
 
         // Priority 4: Vertical-Hand Slap Swipe when hologram cards are active.
         if has_hologram_cards && self.swipe_cooldown_secs <= 0.0 {
@@ -852,6 +1198,7 @@ enum WorkerEvent {
         onnx_face: bool,
         onnx_note: Option<String>,
     },
+    FastSwipe(SwipeDirection),
     AiResult {
         landmarks: LandmarkFrame,
         dt_secs: f32,
@@ -940,6 +1287,7 @@ pub struct VisionState {
     custom_matcher: CustomGestureMatcher,
     stop_flag: Option<Arc<AtomicBool>>,
     preview_upload_enabled: Arc<AtomicBool>,
+    fast_swipe_armed: Arc<AtomicBool>,
     latest_preview: Arc<Mutex<Option<Arc<PreviewFrame>>>>,
     preview_seq: Arc<AtomicU64>,
     cam_fps_atomic: Arc<AtomicU32>,
@@ -983,6 +1331,7 @@ impl Default for VisionState {
             custom_matcher: CustomGestureMatcher::default(),
             stop_flag: None,
             preview_upload_enabled: Arc::new(AtomicBool::new(true)),
+            fast_swipe_armed: Arc::new(AtomicBool::new(false)),
             latest_preview: Arc::new(Mutex::new(None)),
             preview_seq: Arc::new(AtomicU64::new(0)),
             cam_fps_atomic: Arc::new(AtomicU32::new(0)),
@@ -1104,6 +1453,7 @@ impl VisionState {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let preview_flag = Arc::clone(&self.preview_upload_enabled);
+        let fast_swipe_armed = Arc::clone(&self.fast_swipe_armed);
         let latest_preview = Arc::clone(&self.latest_preview);
         let preview_seq = Arc::clone(&self.preview_seq);
         let cam_fps_atomic = Arc::clone(&self.cam_fps_atomic);
@@ -1117,6 +1467,7 @@ impl VisionState {
                 v4l2_capture_worker(
                     stop_clone,
                     preview_flag,
+                    fast_swipe_armed,
                     latest_preview,
                     preview_seq,
                     cam_fps_atomic,
@@ -1144,6 +1495,7 @@ impl VisionState {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+        self.fast_swipe_armed.store(false, Ordering::Relaxed);
         self.event_rx = None;
         self.processor.reset();
         self.recorder = None;
@@ -1595,6 +1947,7 @@ fn onnx_inference_worker(
 fn v4l2_capture_worker(
     stop_flag: Arc<AtomicBool>,
     preview_upload_enabled: Arc<AtomicBool>,
+    fast_swipe_armed: Arc<AtomicBool>,
     latest_preview: Arc<Mutex<Option<Arc<PreviewFrame>>>>,
     preview_seq: Arc<AtomicU64>,
     cam_fps_atomic: Arc<AtomicU32>,
@@ -1643,6 +1996,7 @@ fn v4l2_capture_worker(
     let mut frame_count: u64 = 0;
     let mut last_tick = Instant::now();
     let mut ema_cam_fps = 0.0f32;
+    let mut fast_swipe = FastOpticalSwipeDetector::default();
 
     while !stop_flag.load(Ordering::Relaxed) {
         match stream.next() {
@@ -1675,6 +2029,15 @@ fn v4l2_capture_worker(
                 };
                 cam_fps_atomic.store(ema_cam_fps.to_bits(), Ordering::Relaxed);
                 frames_captured_atomic.store(frame_count, Ordering::Relaxed);
+
+                // Run 160x90 pure-Rust optical swipe fast-path at 30 FPS when hologram cards are active.
+                if fast_swipe_armed.load(Ordering::Relaxed) {
+                    if let Some(dir) = fast_swipe.update_rgba(&rgba_buf, fw, fh, dt) {
+                        let _ = tx.send(WorkerEvent::FastSwipe(dir));
+                    }
+                } else {
+                    fast_swipe.tick_disarmed(dt);
+                }
 
                 let frame = Arc::new(PreviewFrame {
                     width: fw,
@@ -1834,7 +2197,7 @@ fn poll_vision_worker(
                     holo.camera_tracking_active = onnx_face || onnx_hands;
                     vision.detail = if onnx_hands && onnx_face {
                         format!(
-                            "V4L2 {device} ({width}x{height} {pixel_format} 30 FPS) + Async ONNX Hand/Face active."
+                            "V4L2 {device} ({width}x{height} {pixel_format} 30 FPS) + Hybrid ROI ONNX + Fast-Swipe active."
                         )
                     } else if let Some(note) = onnx_note {
                         format!(
@@ -1845,6 +2208,39 @@ fn poll_vision_worker(
                             "V4L2 {device} ({width}x{height} {pixel_format}) partial ONNX loaded."
                         )
                     };
+                }
+            }
+            WorkerEvent::FastSwipe(dir) => {
+                let onnx_hands_running = matches!(
+                    vision.status,
+                    VisionStatus::ActiveV4l2 {
+                        onnx_hands: true,
+                        ..
+                    }
+                );
+                let eligible = vision.spatial_control_enabled
+                    && !omnicron.cards.is_empty()
+                    && !vision.is_recording_gesture()
+                    && !vision.gesture.blocks_custom_matcher()
+                    && (!onnx_hands_running || !vision.processor.is_swipe_on_cooldown());
+                if eligible {
+                    let gesture = if onnx_hands_running {
+                        vision.processor.notify_external_swipe(dir)
+                    } else {
+                        match dir {
+                            SwipeDirection::Left => ActiveGesture::SwipeNext,
+                            SwipeDirection::Right => ActiveGesture::SwipePrev,
+                        }
+                    };
+                    vision.gesture = gesture;
+                    vision.custom_matcher.reset();
+                    let (tag, msg) = match dir {
+                        SwipeDirection::Left => ("SPATIAL:SWIPE NEXT", omnicron.focus_next_card()),
+                        SwipeDirection::Right => ("SPATIAL:SWIPE PREV", omnicron.focus_prev_card()),
+                    };
+                    if let Some(notice) = msg {
+                        watson.push_log(tag, notice, LogTone::Tool);
+                    }
                 }
             }
             WorkerEvent::AiResult {
@@ -2113,6 +2509,13 @@ fn poll_vision_worker(
             }
         }
     }
+
+    let fast_armed = vision.is_active()
+        && vision.spatial_control_enabled
+        && !omnicron.cards.is_empty()
+        && !vision.is_recording_gesture()
+        && !vision.gesture.blocks_custom_matcher();
+    vision.fast_swipe_armed.store(fast_armed, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -2615,6 +3018,7 @@ mod tests {
 
         matcher.reset();
         let mut fires = 0;
+        let mut first_fire_step = None;
         for step in 0..16 {
             let out = matcher.update(&peace_vec, &peace_angles, wrist, &saved, 0.1);
             assert_eq!(out.closest_name.as_deref(), Some("Peace"));
@@ -2623,15 +3027,17 @@ mod tests {
                 assert!(out.precision_pct >= PRECISION_TRIGGER_THRESHOLD);
                 assert!(out.stability_pct >= STABILITY_TRIGGER_THRESHOLD);
             }
-            if step < 6 {
+            if step < 4 {
                 assert!(out.triggered.is_none());
             }
             if let Some(g) = out.triggered {
                 assert_eq!(g.command, GestureCommand::Explode);
+                first_fire_step.get_or_insert(step);
                 fires += 1;
             }
         }
-        // Holding continuously for 1.6s must fire exactly once due to one-shot latch.
+        // step 0 builds 2-frame stability; steps 1..4 accumulate 0.4s >= 0.35s hold, firing once.
+        assert_eq!(first_fire_step, Some(4));
         assert_eq!(fires, 1);
 
         // Changing to a non-matching hand disarms the latch cleanly and emits a deviation hint.
@@ -2745,6 +3151,132 @@ mod tests {
         assert!(
             waiter.join().expect("waiter thread joins cleanly").is_none(),
             "wake_all must unblock waiting worker and return None"
+        );
+    }
+
+    fn render_hand_block_rgba(cx: i32, cy: i32, bg: u8, fg: u8) -> Vec<u8> {
+        let mut rgba = vec![bg; FAST_SWIPE_W * FAST_SWIPE_H * 4];
+        for y in 0..FAST_SWIPE_H {
+            for x in 0..FAST_SWIPE_W {
+                let i = (y * FAST_SWIPE_W + x) * 4;
+                rgba[i + 3] = 255;
+                if (x as i32 - cx).abs() <= 12 && (y as i32 - cy).abs() <= 22 {
+                    rgba[i] = fg;
+                    rgba[i + 1] = fg;
+                    rgba[i + 2] = fg;
+                }
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn fast_optical_swipe_tracks_horizontal_motion_centroid_and_respects_cooldown() {
+        let mut detector = FastOpticalSwipeDetector::default();
+
+        // 1. Global lighting flash (> 55% frame changes simultaneously) must NOT trigger swipe.
+        let dark = vec![20u8; FAST_SWIPE_W * FAST_SWIPE_H * 4];
+        let bright = vec![220u8; FAST_SWIPE_W * FAST_SWIPE_H * 4];
+        assert!(detector.update_rgba(&dark, FAST_SWIPE_W, FAST_SWIPE_H, 0.033).is_none());
+        assert!(detector.update_rgba(&bright, FAST_SWIPE_W, FAST_SWIPE_H, 0.033).is_none());
+
+        // 2. Rapid vertical hand lift must NOT trigger horizontal swipe.
+        detector.reset();
+        for cy in [72, 58, 44, 30, 18] {
+            let frame = render_hand_block_rgba(80, cy, 20, 225);
+            assert!(
+                detector
+                    .update_rgba(&frame, FAST_SWIPE_W, FAST_SWIPE_H, 0.033)
+                    .is_none(),
+                "vertical lift must not misfire horizontal swipe"
+            );
+        }
+
+        // 3. Rapid right-to-left slap across 160x90 triggers SwipeDirection::Left.
+        detector.reset();
+        let mut fired_left = false;
+        for cx in [132, 108, 84, 60, 36] {
+            let frame = render_hand_block_rgba(cx, 45, 20, 230);
+            if let Some(dir) = detector.update_rgba(&frame, FAST_SWIPE_W, FAST_SWIPE_H, 0.033) {
+                assert_eq!(dir, SwipeDirection::Left);
+                fired_left = true;
+            }
+        }
+        assert!(fired_left, "expected fast right-to-left motion to fire SwipeDirection::Left");
+
+        // 4. Immediate return motion inside 0.7s cooldown must be blocked.
+        for cx in [44, 72, 100, 128] {
+            let frame = render_hand_block_rgba(cx, 45, 20, 230);
+            assert!(
+                detector
+                    .update_rgba(&frame, FAST_SWIPE_W, FAST_SWIPE_H, 0.033)
+                    .is_none(),
+                "return sweep during 0.7s cooldown must be suppressed"
+            );
+        }
+
+        // 5. Advance beyond 0.7s cooldown, then left-to-right slap triggers SwipeDirection::Right.
+        detector.tick_disarmed(SWIPE_COOLDOWN_SECS + 0.1);
+        let mut fired_right = false;
+        for cx in [28, 52, 76, 100, 124] {
+            let frame = render_hand_block_rgba(cx, 45, 20, 230);
+            if let Some(dir) = detector.update_rgba(&frame, FAST_SWIPE_W, FAST_SWIPE_H, 0.033) {
+                assert_eq!(dir, SwipeDirection::Right);
+                fired_right = true;
+            }
+        }
+        assert!(
+            fired_right,
+            "expected left-to-right slap after cooldown to fire SwipeDirection::Right"
+        );
+
+        // 6. Single-authority cooldown in GestureProcessor suppresses ONNX swipe after FastSwipe.
+        let mut proc = GestureProcessor::default();
+        assert_eq!(
+            proc.notify_external_swipe(SwipeDirection::Left),
+            ActiveGesture::SwipeNext
+        );
+        assert!(proc.is_swipe_on_cooldown());
+        for x in [0.68f32, 0.56, 0.44] {
+            let f = LandmarkFrame {
+                head_offset: None,
+                face: None,
+                hands: vec![upright_slap_hand(x, 0.55, true)],
+            };
+            assert!(
+                proc.update(&f, 0.04, 0.0, 1.0, 0.30, true).swipe.is_none(),
+                "ONNX swipe must be blocked while FastSwipe cooldown is active"
+            );
+        }
+    }
+
+    #[test]
+    fn one_euro_filter_suppresses_tiny_jitter_and_tracks_fast_step_rapidly() {
+        let mut euro = OneEuroFilter1D::from_smoothing(0.30);
+        euro.reset_to(0.50);
+
+        // 1. Stationary micro-tremor (+-0.002 at 60 Hz) must stay heavily damped (< 35% of input amplitude).
+        let mut max_dev = 0.0f32;
+        for step in 0..20 {
+            let noisy = 0.50 + if step % 2 == 0 { 0.002 } else { -0.002 };
+            let out = euro.filter(noisy, 0.016);
+            max_dev = max_dev.max((out - 0.50).abs());
+        }
+        assert!(
+            max_dev < 0.0007,
+            "One-Euro should heavily damp stationary tremor, got max_dev={max_dev}"
+        );
+
+        // 2. Sudden fast step jump (0.50 -> 0.80) must converge far faster than static low-cutoff EMA.
+        let mut static_ema = 0.50f32;
+        let mut euro_val = 0.50f32;
+        for _ in 0..4 {
+            euro_val = euro.filter(0.80, 0.016);
+            static_ema += (0.80 - static_ema) * 0.15;
+        }
+        assert!(
+            euro_val > 0.72 && euro_val > static_ema + 0.08,
+            "One-Euro must slash lag on fast motion: euro={euro_val}, static_ema={static_ema}"
         );
     }
 }
